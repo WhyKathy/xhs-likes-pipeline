@@ -30,12 +30,12 @@
 ```text
  浏览器（Tampermonkey）              本地服务（Python）                 文件系统
 ┌──────────────────────────┐   ┌─────────────────────────┐   ┌──────────────────────────┐
-│ 1. 扫「赞过」卡片          │   │ 4. 幂等入队（SQLite）    │   │ data/raw/note_{id}/      │
-│ 2. 读 note_id + 完整链接   │──▶│ 5. 单消费者串行处理      │──▶│  ├─ meta.json            │
-│ 3. 点开弹层取正文/图/评论  │   │ 6. 下载图 → OCR → LLM   │   │  ├─ raw_text.md          │
-└──────────────────────────┘   └─────────────────────────┘   │  ├─ ocr_text.md          │
-         ▲                                                      │  ├─ comments.md          │
-         │ 已处理判定（服务端为准）                              │  └─ images/01.jpg        │
+│ 1. 注入页面主世界          │   │ 4. 幂等入队（SQLite）    │   │ data/raw/note_{id}/      │
+│ 2. 旁听页面自身接口响应    │──▶│ 5. GET 详情页 HTML      │──▶│  ├─ meta.json            │
+│ 3. 挖出 note_id + token   │   │ 6. 解析 __INITIAL_STATE__│   │  ├─ raw_text.md          │
+└──────────────────────────┘   │ 7. 下图 → OCR → LLM     │   │  ├─ ocr_text.md          │
+         ▲                      └─────────────────────────┘   │  ├─ detail.html.gz       │
+         │ 脚本自己不发任何请求                                  │  └─ images/01.jpg        │
          └──────────────────────────────────────────────────────┴──────────────────────────┘
                                                                │
                                               人工复核 ─────────┘  填分类 / 目标目录 / 是否加工
@@ -45,14 +45,25 @@
 
 人工复核是流水线上的必经闸门，不是可选步骤：没填分类和目标目录的素材，永远不会进入知识库。
 
-## 取数为什么在浏览器里做
+## 取数为什么这样切
 
-小红书 Web 业务接口要 `x-s` / `x-t` / `x-s-common` 三个签名头，签名由前端 JS 现场算，输入包含请求路径、请求体、`a1` cookie 和设备指纹。这带来一个直接后果：
+三段数据用三种取法，各自选最省事、最不易失效的那条：
 
-- 纯后端 HTTP 请求 → 必须复现整套混淆 JS 签名算法 → 属逆向，且算法一改就失效
-- 油猴脚本里 `fetch` 同源接口 → **不会**自动带 `x-s`，一样要自己造签名
+| 段 | 在哪 | 怎么拿 | 为什么不用别的方式 |
+| --- | --- | --- | --- |
+| 赞过列表 | 浏览器 | 注入页面主世界，旁听页面**自己发出的**接口响应，从响应里挖 `note_id` 与 `xsec_token` | 列表需要登录态；旁听不发请求、不造签名、不依赖 DOM 类名 |
+| 笔记正文 | 后端 | `GET /explore/{id}?xsec_token=…` → 正则取 `window.__INITIAL_STATE__` | 实测匿名可取，字段比 DOM 全，改版只影响解析器 |
+| 图片 / 封面 | 后端 | 直链普通 GET | 无需 Referer、无需凭证 |
 
-所以唯一零逆向的路径是：**在页面里点开笔记弹层，读已经渲染好的 DOM**。签名由页面自己管，脚本只读结果。代价是速度（约 1.5–3s/条）和选择器依赖前端结构 —— 这个代价在个人低频使用的场景下可以接受。
+两条来自实测的硬事实（不是推断）：
+
+1. **详情页 HTML 里有 `__INITIAL_STATE__`**，`note.noteDetailMap[id].note` 含 `desc` / `imageList` / `type` / `tagList` / `interactInfo`。带 token 时匿名 GET 即可，不需要 cookie。
+2. **赞过页卡片的 `<a>` href 里没有 `xsec_token`**（有人实测 41 条全是裸链接），token 只在页面接口响应里，或点开笔记后的地址栏。
+
+第 2 条是设计上的关键分岔：如果按「从卡片链接取 URL」的思路做，拿到的全是裸链接，一条都打不开。
+
+浏览器侧**不解析正文**，只做「捡 ID 和 token」这一件事，所以前端改版最多影响一个正则，不会让整条流水线停摆。
+
 
 ## 一条素材长什么样
 
@@ -94,13 +105,27 @@ xhs-likes-pipeline/
 ├─ docs/index.html            # 项目主页（GitHub Pages）
 ├─ userscript/                # Tampermonkey 脚本（M2）
 └─ service/                   # 本地服务（M1）
-   ├─ api/                    #   HTTP 接口 + 幂等入队
+   ├─ api/                    #   HTTP 接口 + 幂等入队 + 本机配对鉴权
    ├─ worker/                 #   单消费者串行处理
-   ├─ fetcher/                #   静态资源下载（带 Referer）
+   ├─ detail/                 #   详情页 HTML 拉取 + __INITIAL_STATE__ 解析
+   ├─ downloader/             #   媒体直链下载
    ├─ ocr/                    #   PaddleOCR
    ├─ classifier/             #   LLM 分类建议
    └─ store/                  #   目录约定 + meta 原子写
 ```
+
+## 参考实现
+
+这套设计不是凭空想的，取数路径是从几个公开项目里读出来的，详见 [prd.md §13](./prd.md)。
+
+| 项目 | 借了什么 |
+| --- | --- |
+| [DajiaoFish/Social-favboard](https://github.com/DajiaoFish/Social-favboard) | 注入主世界旁听 `fetch`/`XHR`；`note_id + xsec_token` 通用挖掘；垃圾标题过滤；本机端口探测 + 配对 token；积压重发 |
+| [bonchiang96/xiaohongshu-importer](https://github.com/bonchiang96/xiaohongshu-importer) | `__INITIAL_STATE__` → `noteDetailMap[id].note` 的解析路径；图片直链可匿名下载 |
+| [JoeanAmier/XHS-Downloader](https://github.com/JoeanAmier/XHS-Downloader) | 详情页 HTML 解析路线的交叉验证；请求间隔与重试策略 |
+| [chubbyguan/chubbyskills](https://github.com/chubbyguan/chubbyskills) | 二期：多平台内容入知识库的组织方式 |
+
+另有一些项目（`Spider_XHS`、`RedCrack` 等）走的是复现 `x-s` 签名的路线。本项目**不采用**——它需要跟着前端 JS 一起改，维护成本远高于收益，也越过了本项目的合规红线。
 
 ## 隐私
 
