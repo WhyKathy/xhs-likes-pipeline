@@ -13,6 +13,7 @@ from typing import Callable
 from urllib.parse import parse_qs, urlparse
 
 from . import __version__, classifier, detail, downloader, ocr, store
+from .detail import SiteRestricted
 from .config import Config
 from .queue import Queue
 
@@ -304,6 +305,12 @@ class Pipeline:
                 job.get("capture_via") or "xhr",
                 job.get("comments") or [],
             )
+        except SiteRestricted as e:
+            # 整个会话被风控：这条不是"失败"，是环境变了。放回队列且不消耗
+            # attempts，然后把异常抛给上层停机——继续请求只会让标记更重。
+            self._log(f"  {note_id} 风控中断: {e}")
+            self.queue.requeue(note_id, str(e), attempts - 1)
+            raise
         except Exception as e:  # 未预期异常：不吞，但要记进队列而不是让线程死掉
             self._log(f"  {note_id} 处理异常: {e!r}")
             self.queue.fail(note_id, repr(e), attempts, dead=attempts >= 3)
@@ -338,6 +345,12 @@ class WorkerThread(threading.Thread):
         while not self._stop.is_set():
             try:
                 did = self.pipeline.run_once()
+            except SiteRestricted as e:
+                # 风控不是普通异常：继续跑只会把登录态标记得更重。
+                # 停机而不是空转，把决定权交回给人（冷却后再启动）。
+                self._log(f"[worker] 风控中断，已停止消费: {e}")
+                self._stop.set()
+                return
             except Exception as e:
                 self._log(f"[worker] 循环异常: {e!r}")
                 did = False

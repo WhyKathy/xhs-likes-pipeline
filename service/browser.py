@@ -16,6 +16,7 @@
 from __future__ import annotations
 
 import json
+import os
 import random
 import re
 import time
@@ -228,14 +229,16 @@ class BrowserFetch:
         profile_dir: Path,
         log,
         headless: bool = False,
-        min_gap: float = 1.5,
-        max_gap: float = 3.0,
+        min_gap: float | None = None,
+        max_gap: float | None = None,
     ):
         self.profile_dir = profile_dir
         self.log = log
         self.headless = headless
-        self.min_gap = min_gap
-        self.max_gap = max_gap
+        # 逐篇间隔可用环境变量调慢。默认 1.5–3s 在正常情况下够用；风控之后
+        # 要降到 8–15s 才稳，这种时候不该改代码。
+        self.min_gap = float(os.environ.get("XHS_MIN_GAP", 1.5)) if min_gap is None else min_gap
+        self.max_gap = float(os.environ.get("XHS_MAX_GAP", 3.0)) if max_gap is None else max_gap
         self._pw = None
         self._ctx = None
         self._page = None
@@ -332,6 +335,52 @@ class BrowserFetch:
         }
     }"""
 
+    # 验证页特征。命中就不是"这一篇拿不到"，而是整个会话被风控了：继续逐条
+    # 请求只会把登录态标记得更重，所以必须抛 SiteRestricted 让上层停机。
+    _RESTRICT_JS = """() => {
+        const u = location.href || '';
+        const t = document.title || '';
+        const b = (document.body && document.body.innerText || '').slice(0, 600);
+        const marks = ['安全验证','请完成验证','拖动滑块','人机验证','访问过于频繁',
+                       '操作过于频繁','当前访问异常','异常流量','请稍后再试','网络环境异常'];
+        const hit = marks.find(m => b.includes(m) || t.includes(m)) || '';
+        return {url: u, title: t, hit};
+    }"""
+
+    def _check_restricted(self) -> None:
+        from . import detail
+
+        try:
+            r = self._page.evaluate(self._RESTRICT_JS) or {}
+        except Exception:
+            return
+        hit = (r.get("hit") or "").strip()
+        url = (r.get("url") or "").lower()
+        if hit or re.search(r"verify|captcha|/website-login", url):
+            raise detail.SiteRestricted(
+                f"站点要求验证（命中「{hit or url}」）：{r.get('url')}"
+            )
+
+    def _content(self, tries: int = 3) -> str:
+        """读 DOM。页面在跳转时 content() 会直接抛异常，等一下再读。
+
+        风控生效时服务端会把详情页转走，导航一直不停，重试也拿不到——那种情况
+        由 _check_restricted 提前拦住，不走这里。
+        """
+        from . import detail
+
+        last = ""
+        for _ in range(tries):
+            try:
+                return self._page.content()
+            except Exception as e:
+                last = str(e)
+                try:
+                    self._page.wait_for_load_state("domcontentloaded", timeout=5000)
+                except Exception:
+                    self._page.wait_for_timeout(800)
+        raise detail.DetailError(f"页面持续跳转，读不到内容: {last}", retryable=True)
+
     def __call__(self, url: str) -> str:
         from . import detail
 
@@ -353,8 +402,11 @@ class BrowserFetch:
         except Exception as e:
             raise detail.DetailError(f"浏览器导航失败: {e}", retryable=True) from e
 
+        # 先看是不是被转到了验证页，再决定要不要继续读内容
+        self._check_restricted()
+
         ready = self._wait_rendered(note_id)
-        html = self._page.content()
+        html = self._content()
 
         # 用运行时 state 替换 DOM 里那一段 SSR 文本，让存档的 HTML 自带真数据。
         # 这样做而不是另起一套 DOM 解析：解析层只认 __INITIAL_STATE__，改一处
@@ -371,7 +423,9 @@ class BrowserFetch:
             else:
                 html = f"<script>window.__INITIAL_STATE__={runtime}</script>" + html
         elif not self._looks_like_note(html):
-            # 运行时没有 note，DOM 也没有：这才是真的没数据。
+            # 运行时没有 note，DOM 也没有：先排除被转走（风控），再判空壳。
+            # 这两件事的处置完全不同——空壳值得重试，被风控要立刻停。
+            self._check_restricted()
             raise detail.DetailError(
                 f"页面未渲染出正文（判据={ready or 'none'}，{len(html)} 字节）",
                 retryable=True,

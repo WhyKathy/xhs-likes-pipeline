@@ -54,6 +54,15 @@ class DetailError(Exception):
         self.status = status
 
 
+class SiteRestricted(Exception):
+    """站点把页面转到了验证/登录页——整个会话被风控，不是单条笔记的问题。
+
+    必须和 DetailError 分开：单条失败可以重试或记 dead，但这类失败如果还继续
+    逐条请求，只会把登录态标记得更重。上层收到它要立刻停整个消费循环，把作业
+    放回队列（不消耗 attempts），冷却后再续。
+    """
+
+
 def build_url(note_id: str, token: str, source: str = "pc_user") -> str:
     from urllib.parse import quote
 
