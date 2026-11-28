@@ -176,10 +176,12 @@ xhs-likes-pipeline/
 │  ├─ cli.py                      #   serve / doctor / stats / dead / revive / reparse
 │  ├─ httpapi.py                  #   /ping /v1/ingest /v1/jobs /v1/comments /v1/revive
 │  ├─ queue.py                    #   SQLite 持久队列，claim_next 用 BEGIN IMMEDIATE
-│  ├─ worker.py                   #   单消费者（串行度恒为 1），编排下面四个
-│  ├─ detail.py                   #   GET 详情页 → __INITIAL_STATE__ → 归一字段
+│  ├─ worker.py                   #   单消费者（串行度恒为 1），编排下面五个
+│  ├─ pacing.py                   #   两条通道的速率上限 + 长停顿 + 会话预算
+│  ├─ browser.py                  #   Playwright：登录、导航取数、验证页识别
+│  ├─ detail.py                   #   __INITIAL_STATE__ → 归一字段
 │  ├─ downloader.py               #   媒体直链下载，单张失败不影响其它
-│  ├─ ocr.py                      #   PaddleOCR 适配，缺依赖时降级而非报错
+│  ├─ ocr.py                      #   Vision / PaddleOCR 双后端，缺依赖时降级
 │  ├─ classifier.py               #   LLM 分类建议，拿不准就返回空 + low
 │  └─ store.py                    #   目录契约 + meta 原子写 + 字段校验
 ├─ tests/
@@ -221,7 +223,26 @@ xhs-likes-pipeline/
 | 无管理界面 | 人工复核直接改 `meta.json`。这是一期明确的范围外，不是遗漏 |
 | OCR 需要自备环境 | PaddleOCR 在 Apple Silicon 上的安装有坑，先看官方文档。不装不影响采集 |
 | 一个浏览器窗口 | 旁听靠页面自身请求触发，多开标签页会各投各的，靠服务端幂等收敛，不会重复落盘 |
-| 逐篇间隔 1.5–3s，一篇约 3.5s | 800 条要 40 分钟以上。固定节奏是最容易被识别的特征之一，所以刻意随机化；不建议为提速把间隔调到 0。风控之后用 `XHS_MIN_GAP` / `XHS_MAX_GAP` 调到 8–15s |
+| 节奏是"每分钟几次"，不是"每条隔几秒" | 详情页 6 篇/分钟、图片 25 张/分钟两条通道分开限速，见下节。800 条要一小时以上，这是刻意的 |
+
+### 为什么限的是速率，不是间隔
+
+一开始的做法是"每篇之间随机停 1.5–3 秒"。它没用，因为**速率 = 1/(延时 + 处理时间)**，处理一变快，延时就白设了。
+
+实测数据：一次 44 分钟、501 条的全量采集，前 25 分钟 7.2 条/分钟，后 15 分钟涨到 **16.2 条/分钟**，随即被风控。原因不是间隔缩短，而是后段进入视频密集区——视频笔记只有 1 个媒体、没有 OCR，单条 3.7 秒就处理完，那 1.5 秒的延时被处理时间吞掉了。
+
+第二条通道当时完全没管：图片 2690 张 / 44 分钟 ≈ **61 张/分钟**，而且是裸 `urllib`（无 cookie、无 Referer）。它是先响的那个——某篇 17 图的笔记在两秒内打 17 个请求，整篇 403。
+
+现在两条通道各有速率上限，由 `service/pacing.py` 统一控：
+
+| 通道 | 默认 | 环境变量 |
+| --- | --- | --- |
+| 详情页导航 | 6 篇/分钟 | `XHS_NOTES_PER_MIN` |
+| 图片直链 | 25 张/分钟 | `XHS_IMAGES_PER_MIN` |
+| 长停顿 | 每 18 篇歇 20–60s | `XHS_PAUSE_EVERY` / `XHS_PAUSE_MIN` / `XHS_PAUSE_MAX` |
+| 单次会话上限 | 25 分钟 | `XHS_SESSION_MINUTES`（0 = 不限） |
+
+长停顿比"把每条间隔拉长"划算：它破坏的是"连续匀速"这个形态，而不增加总时间太多。
 
 ### 跑着跑着被要求验证怎么办
 
@@ -233,7 +254,13 @@ Page.content: Unable to retrieve content because the page is navigating
 
 三条笔记里挂一条，接着越来越密——这是页面在被服务端重定向，不是单篇笔记的问题。
 
-现在的处理是**立刻停机**：取数层认出验证页（标题/正文里的「安全验证」「拖动滑块」「访问过于频繁」，以及 `/verify`、`/captcha` 路径）就抛 `SiteRestricted`，worker 把当前作业放回队列、**不消耗重试次数**，然后停掉整个消费循环。接着请求只会让登录态被标得更重。
+现在有三层防线：
+
+1. **早期降速**：任何一次"读不到正文"就把两条通道一起降 1.5×，不等确认
+2. **连续失败停机**：连着 3 篇抓不到正文，判定环境已变，降 2× 并停机
+3. **识别验证页**：标题/正文命中「安全验证」「拖动滑块」「访问过于频繁」，或路径是 `/verify`、`/captcha`，立刻抛 `SiteRestricted`
+
+后两种情况都会把当前作业**放回队列且不消耗重试次数**。接着请求只会让登录态被标得更重。
 
 恢复顺序：
 
@@ -241,8 +268,8 @@ Page.content: Unable to retrieve content because the page is navigating
 # 1. 冷却。别急着试，半小时内重复请求只会延长封锁
 sleep 1800
 
-# 2. 放慢两倍以上再续。剩下的作业还在队列里，不用重新采集
-XHS_MIN_GAP=8 XHS_MAX_GAP=15 python3 -m service serve
+# 2. 用默认的保守节奏接着跑，剩下的作业还在队列里，不用重新采集
+python3 -m service serve
 ```
 
 如果冷却后打开小红书仍要求验证，说明登录态本身被标记了：手动在那个 Chrome 窗口里过一次验证，profile 会带着新状态继续用。

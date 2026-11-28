@@ -7,13 +7,12 @@
 
 from __future__ import annotations
 
-import random
 import time
 import urllib.error
 import urllib.request
 from pathlib import Path
 
-from . import store
+from . import pacing, store
 
 _UA = (
     "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 "
@@ -75,10 +74,6 @@ def download(url: str, dest_dir: Path, index: int, timeout: float = 30.0) -> tup
     return dest, len(data)
 
 
-# 每张图之间的随机间隔。CDN 对同一时刻的连续请求会整批 403，隔几秒再下就 200；
-# 一篇 17 图的笔记若背靠背发请求，会一条不剩地被拒。
-_IMG_GAP = (0.08, 0.22)
-
 # 退避序列（秒）。总窗口约 10s：实测 403 的封锁窗口在秒级，0.6/1.2s 这种
 # 短退避落在窗口内，三次尝试全部失败，等于没有重试。
 _RETRY_DELAYS = (1.2, 3.0, 6.0)
@@ -104,8 +99,10 @@ def download_all(
     ok: list[tuple[int, Path, str]] = []
     bad: list[tuple[int, str, str]] = []
     for i, u in enumerate(urls, 1):
+        # 图片是独立的一条通道：一篇 18 图的笔记原本会在两秒内打 18 个请求，
+        # 实测这正是最先被 403 的地方。速率由 pacing.IMG 统一管。
         if i > 1:
-            time.sleep(random.uniform(*_IMG_GAP))
+            pacing.IMG.wait()
         last: str = ""
         for attempt in range(retries + 1):
             try:

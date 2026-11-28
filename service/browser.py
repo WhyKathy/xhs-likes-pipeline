@@ -16,7 +16,6 @@
 from __future__ import annotations
 
 import json
-import os
 import random
 import re
 import time
@@ -235,15 +234,19 @@ class BrowserFetch:
         self.profile_dir = profile_dir
         self.log = log
         self.headless = headless
-        # 逐篇间隔可用环境变量调慢。默认 1.5–3s 在正常情况下够用；风控之后
-        # 要降到 8–15s 才稳，这种时候不该改代码。
-        self.min_gap = float(os.environ.get("XHS_MIN_GAP", 1.5)) if min_gap is None else min_gap
-        self.max_gap = float(os.environ.get("XHS_MAX_GAP", 3.0)) if max_gap is None else max_gap
+        # 节奏不再由这里管，统一交给 pacing.DOC。保留这两个参数只是为了兼容
+        # 老调用方：显式传了就映射成速率上限（60/max_gap）与最小间隔。
+        if min_gap is not None or max_gap is not None:
+            from . import pacing
+
+            if max_gap:
+                pacing.DOC.per_min = 60.0 / float(max_gap)
+            if min_gap is not None:
+                pacing.DOC.min_gap = float(min_gap)
         self._pw = None
         self._ctx = None
         self._page = None
         self._nav_used = 0
-        self._last_at = 0.0
 
     def open(self) -> None:
         from playwright.sync_api import sync_playwright
@@ -433,20 +436,30 @@ class BrowserFetch:
 
         self._nav_used += 1
         if self._nav_used == 1:
-            self.log(
-                f"[fetch] 导航通道就绪（判据 {ready}，运行时 state {len(runtime)} 字符），"
-                f"逐篇间隔 {self.min_gap:g}–{self.max_gap:g}s"
-            )
+            from . import pacing
+
+            self.log(f"[fetch] 导航通道就绪（判据 {ready}，运行时 state {len(runtime)} 字符）")
+            self.log(f"[pace] {pacing.describe()}")
+        self._after_note()
         return html
 
     def _pace(self) -> None:
-        """两篇之间的随机间隔。固定节奏是最容易被识别的特征之一。"""
-        if self._last_at:
-            gap = random.uniform(self.min_gap, self.max_gap)
-            elapsed = time.monotonic() - self._last_at
-            if elapsed < gap:
-                time.sleep(gap - elapsed)
-        self._last_at = time.monotonic()
+        """发请求前先过速率闸门（见 pacing 模块）。
+
+        这里不再自己算 sleep：固定延时控制不了速率——单条处理变快（视频笔记
+        只有 1 个媒体、无 OCR，3.7s 就结束）时，延时会直接被处理时间吞掉，
+        实测吞吐会从 7 条/分钟涨到 16 条/分钟。速率要按"每分钟多少次"定，
+        再倒推等待。
+        """
+        from . import pacing
+
+        pacing.DOC.wait()
+
+    def _after_note(self) -> None:
+        """一篇处理完之后：记一次，到点做长停顿。"""
+        from . import pacing
+
+        pacing.DOC.tick()
 
     def close(self) -> None:
         for obj in (self._ctx, self._pw):

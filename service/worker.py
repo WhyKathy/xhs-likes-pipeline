@@ -12,7 +12,7 @@ from pathlib import Path
 from typing import Callable
 from urllib.parse import parse_qs, urlparse
 
-from . import __version__, classifier, detail, downloader, ocr, store
+from . import __version__, classifier, detail, downloader, ocr, pacing, store
 from .detail import SiteRestricted
 from .config import Config
 from .queue import Queue
@@ -64,6 +64,10 @@ class Pipeline:
 
         self.ocr_ok, self.ocr_note = ocr.status() if enable_ocr else (False, "已禁用")
         self.llm_cfg = classifier.load_config(cfg.state_dir) if enable_llm else classifier.LLMConfig()
+
+        # 连续"抓不到正文"的计数。单条失败可能只是这篇有问题，连着几条就是
+        # 环境在变——用来在明确被转到验证页之前就降速、必要时停机。
+        self._soft_fails = 0
 
     # ------------------------------------------------------------ 快照
 
@@ -129,8 +133,13 @@ class Pipeline:
                 last = e
                 if not e.retryable or i >= len(self.backoff):
                     raise
+                # 早期征兆：一次"读不到正文"就把两条通道一起降速。等到页面
+                # 明确被转到验证页再降就晚了，那时账号已经被标记。
+                doc_f, _ = pacing.slowdown(1.5)
+                self._log(
+                    f"  {note_id} 抓取失败（{e}），降速到 {doc_f:g}× 后 {self.backoff[i]:g}s 重试"
+                )
                 wait = self.backoff[i]
-                self._log(f"  {note_id} 抓取失败（{e}），{wait:g}s 后重试")
                 if wait:
                     time.sleep(wait)
         raise detail.DetailError(str(last), retryable=False)
@@ -317,6 +326,19 @@ class Pipeline:
             return True
 
         st = res["status"]
+        if st == "invalid" and str(res.get("reason", "")).startswith("详情抓取失败"):
+            # 连着几篇都读不到正文，说明不是这几篇的问题，是环境在变。
+            # 主动停机比等着被转到验证页好：前者只是慢，后者账号被标记。
+            self._soft_fails += 1
+            if self._soft_fails >= 3:
+                self.queue.requeue(note_id, res["reason"], attempts - 1)
+                doc_f, _ = pacing.slowdown(2.0)
+                raise SiteRestricted(
+                    f"连续 {self._soft_fails} 篇抓不到正文，已降速到 {doc_f:g}× 并停机"
+                )
+        else:
+            self._soft_fails = 0
+
         if st == "rejected":
             # 可恢复：链接里可能还没有 token，等脚本下次补
             self.queue.requeue(note_id, res["reason"], attempts)
@@ -356,6 +378,14 @@ class WorkerThread(threading.Thread):
                 did = False
             if did:
                 self.processed += 1
+                budget = pacing.session_budget_minutes()
+                if budget and pacing.elapsed_minutes() >= budget:
+                    self._log(
+                        f"[worker] 已跑 {pacing.elapsed_minutes():.0f} 分钟，达到单次会话上限 "
+                        f"{budget:g} 分钟，停止消费。歇一会再启动即可续。"
+                    )
+                    self._stop.set()
+                    return
                 continue
             self._stop.wait(self.poll_interval)
         self._log("[worker] 停止")
