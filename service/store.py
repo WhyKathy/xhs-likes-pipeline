@@ -197,9 +197,11 @@ def is_done(root: Path, note_id: str) -> bool:
     if status not in DONE_STATUS:
         return False
 
-    # 正文说有图、实际一张没落盘：这是缺数据，不是"完成得差一点"
-    if status == "partial" and int(meta.get("image_count") or 0) > 0 and not meta.get("media"):
-        return False
+    # 正文说有图、实际没落全：这是缺数据，不是"完成得差一点"。
+    # 只对图文笔记成立——视频笔记的 image_count 是封面数（1），media 是视频本身。
+    if status == "partial" and meta.get("note_type") == "image":
+        if int(meta.get("image_count") or 0) > len(meta.get("media") or []):
+            return False
     return True
 
 

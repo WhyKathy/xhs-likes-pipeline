@@ -7,6 +7,7 @@
 
 from __future__ import annotations
 
+import random
 import time
 import urllib.error
 import urllib.request
@@ -74,17 +75,27 @@ def download(url: str, dest_dir: Path, index: int, timeout: float = 30.0) -> tup
     return dest, len(data)
 
 
+# 每张图之间的随机间隔。CDN 对同一时刻的连续请求会整批 403，隔几秒再下就 200；
+# 一篇 17 图的笔记若背靠背发请求，会一条不剩地被拒。
+_IMG_GAP = (0.08, 0.22)
+
+# 退避序列（秒）。总窗口约 10s：实测 403 的封锁窗口在秒级，0.6/1.2s 这种
+# 短退避落在窗口内，三次尝试全部失败，等于没有重试。
+_RETRY_DELAYS = (1.2, 3.0, 6.0)
+
+
 def download_all(
     urls: list[str],
     dest_dir: Path,
-    retries: int = 2,
+    retries: int = 3,
 ) -> tuple[list[tuple[int, Path, str]], list[tuple[int, str, str]]]:
     """按顺序下载全部。单张失败不影响其它（PRD：partial 是正常状态）。
 
     重试不是可选优化：图片是正文的一部分（图里常有字），一次网络抖动就把
-    这张图永久丢掉、只留一个 partial 记录，之后没人会回来补。实测一批 18 条
-    在某个时间窗口里图片全部下载失败，而同一 URL 隔两分钟再试就成功——
-    这种失败跟内容无关，重试一次就能救回来。
+    这张图永久丢掉、只留一个 partial 记录，之后没人会回来补。
+
+    `retries` 是重试次数，实际尝试 = retries + 1。每次重试的等待取
+    `_RETRY_DELAYS`，超出长度后沿用最后一个值。
 
     返回 (成功列表[(序号, 路径, 源URL)], 失败列表[(序号, 源URL, 原因)])。
     """
@@ -93,6 +104,8 @@ def download_all(
     ok: list[tuple[int, Path, str]] = []
     bad: list[tuple[int, str, str]] = []
     for i, u in enumerate(urls, 1):
+        if i > 1:
+            time.sleep(random.uniform(*_IMG_GAP))
         last: str = ""
         for attempt in range(retries + 1):
             try:
@@ -102,7 +115,8 @@ def download_all(
             except DownloadError as e:
                 last = str(e)
                 if attempt < retries:
-                    time.sleep(0.6 * (attempt + 1))
+                    delay = _RETRY_DELAYS[min(attempt, len(_RETRY_DELAYS) - 1)]
+                    time.sleep(delay)
         else:
             bad.append((i, u, last))
     return ok, bad
