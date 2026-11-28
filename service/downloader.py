@@ -1,0 +1,91 @@
+"""媒体直链下载。
+
+按 PRD §5.3：图片/封面走普通 GET，不带凭证、不带 Referer——
+两个参考实现（Obsidian 导入插件、XHS-Downloader）都是这么做的，说明 CDN 侧不校验来源。
+如果哪天开始校验，这里会成片失败，特征是"正文成功、图片全 403"，worker 会落到 partial。
+"""
+
+from __future__ import annotations
+
+import urllib.error
+import urllib.request
+from pathlib import Path
+
+from . import store
+
+_UA = (
+    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+)
+
+_EXT_BY_TYPE = {
+    "image/jpeg": ".jpg",
+    "image/jpg": ".jpg",
+    "image/png": ".png",
+    "image/webp": ".webp",
+    "image/gif": ".gif",
+    "image/avif": ".avif",
+}
+
+
+class DownloadError(Exception):
+    pass
+
+
+def _ext_for(content_type: str, url: str) -> str:
+    ct = (content_type or "").split(";")[0].strip().lower()
+    if ct in _EXT_BY_TYPE:
+        return _EXT_BY_TYPE[ct]
+    # URL 里显式带后缀时用它；小红书的 CDN 链接通常没有后缀
+    for e in (".jpg", ".jpeg", ".png", ".webp", ".gif", ".avif"):
+        if url.lower().split("?")[0].endswith(e):
+            return ".jpg" if e == ".jpeg" else e
+    return ".jpg"
+
+
+def download(url: str, dest_dir: Path, index: int, timeout: float = 30.0) -> tuple[Path, int]:
+    """下载到 dest_dir/{index:02d}.{ext}。返回 (路径, 字节数)。
+
+    文件名用序号而非原始 hash：序号是 media[] 顺序与 ocr_text.md 段落对应的根基。
+    """
+    req = urllib.request.Request(
+        url, headers={"User-Agent": _UA, "Accept": "image/avif,image/webp,image/*,*/*;q=0.8"}
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            data = resp.read()
+            ctype = resp.headers.get("Content-Type", "")
+    except urllib.error.HTTPError as e:
+        raise DownloadError(f"HTTP {e.code}") from e
+    except (urllib.error.URLError, TimeoutError, OSError) as e:
+        raise DownloadError(f"网络错误: {e}") from e
+
+    if not data:
+        raise DownloadError("空响应体")
+
+    # 有些 CDN 在失败时返回 200 + HTML 错误页，按内容类型挡掉，避免存成假图片
+    if ctype and not ctype.lower().startswith("image/"):
+        raise DownloadError(f"返回的不是图片: {ctype}")
+
+    ext = _ext_for(ctype, url)
+    dest = Path(dest_dir) / f"{index:02d}{ext}"
+    store.atomic_write_bytes(dest, data)
+    return dest, len(data)
+
+
+def download_all(urls: list[str], dest_dir: Path) -> tuple[list[tuple[int, Path, str]], list[tuple[int, str, str]]]:
+    """按顺序下载全部。单张失败不影响其它（PRD：partial 是正常状态）。
+
+    返回 (成功列表[(序号, 路径, 源URL)], 失败列表[(序号, 源URL, 原因)])。
+    """
+    dest_dir = Path(dest_dir)
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    ok: list[tuple[int, Path, str]] = []
+    bad: list[tuple[int, str, str]] = []
+    for i, u in enumerate(urls, 1):
+        try:
+            p, _ = download(u, dest_dir, i)
+            ok.append((i, p, u))
+        except DownloadError as e:
+            bad.append((i, u, str(e)))
+    return ok, bad

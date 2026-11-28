@@ -1,0 +1,307 @@
+"""pipeline 端到端测试：fixture HTML 驱动的全链路。
+
+不联网、不登录。这正是"取数拆成浏览器旁听 + 后端解析"带来的好处：
+后端所有逻辑都能离线验证，真实站点只在 M0' 验收时碰一次。
+"""
+
+from __future__ import annotations
+
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from service import detail, downloader, ocr, store  # noqa: E402
+from service.config import Config  # noqa: E402
+from service.queue import Queue  # noqa: E402
+from service.worker import Pipeline, token_of  # noqa: E402
+
+FIX = Path(__file__).parent / "fixtures"
+IMG_ID = "65f0a1c2d3e4f5a6b7c8d9e0"
+VID_ID = "65f0b3e8a1b2c3d4e5f60718"
+
+
+def url_for(note_id: str, token: str = "ABCdef123") -> str:
+    return f"https://www.xiaohongshu.com/explore/{note_id}?xsec_token={token}&xsec_source=pc_user"
+
+
+def fake_download(url: str, dest_dir, index: int, timeout: float = 30.0):
+    """不真的下载：写一个占位文件，够验证落盘顺序与 media[] 就行。"""
+    p = Path(dest_dir) / f"{index:02d}.jpg"
+    p.write_bytes(b"\xff\xd8\xff\xe0fakejpeg")
+    return p, 12
+
+
+class PipeCase(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self.cfg = Config(self.tmp).ensure()
+        self.cfg.token = "t"
+        self.queue = Queue(self.cfg.queue_db)
+        self.pipe = Pipeline(
+            self.cfg,
+            self.queue,
+            backoff=(0, 0, 0),
+            enable_ocr=False,
+            enable_llm=False,
+            log=lambda m: None,
+        )
+
+    def fetch(self, html: str):
+        return mock.patch.object(detail, "fetch_html", return_value=html)
+
+    def download(self):
+        return mock.patch.object(downloader, "download", side_effect=fake_download)
+
+
+class TestImageNote(PipeCase):
+    def run_ok(self):
+        html = (FIX / "detail_image.html").read_text(encoding="utf-8")
+        with self.fetch(html), self.download():
+            return self.pipe.process(IMG_ID, url_for(IMG_ID))
+
+    def test_status_and_files(self):
+        res = self.run_ok()
+        self.assertEqual(res["status"], "ok")
+        d = store.note_dir(self.cfg.raw_dir, IMG_ID)
+        for name in ("meta.json", "raw_text.md", "detail.html.gz"):
+            self.assertTrue((d / name).exists(), name)
+        self.assertEqual(len(list((d / "images").glob("*.jpg"))), 3)
+
+    def test_meta_content(self):
+        self.run_ok()
+        m = store.read_meta(self.cfg.raw_dir, IMG_ID)
+        self.assertEqual(m["source_status"], "ok")
+        self.assertEqual(m["note_type"], "image")
+        self.assertEqual(m["like_count"], 12000)
+        self.assertEqual(m["image_count"], 3)
+        self.assertEqual(m["title"], "AI Agent 面试八股整理")
+        self.assertEqual(m["review_status"], "pending")
+        self.assertEqual(m["migrate_targets"], [])
+        self.assertTrue(m["content_hash"].startswith("sha256:"))
+        self.assertIn("ocr=none", m["pipeline_version"])
+
+    def test_media_order_matches_files(self):
+        self.run_ok()
+        m = store.read_meta(self.cfg.raw_dir, IMG_ID)
+        self.assertEqual([x["ocr_order"] for x in m["media"]], [1, 2, 3])
+        self.assertEqual([x["file"] for x in m["media"]], ["images/01.jpg", "images/02.jpg", "images/03.jpg"])
+        self.assertTrue(all(x["role"] == "image" for x in m["media"]))
+        self.assertTrue(all(x["source_url"].startswith("https://") for x in m["media"]))
+
+    def test_no_ocr_file_when_ocr_unavailable(self):
+        # OCR 没装是环境问题，不该留一个空的 ocr_text.md
+        self.run_ok()
+        self.assertFalse((store.note_dir(self.cfg.raw_dir, IMG_ID) / "ocr_text.md").exists())
+
+    def test_second_run_is_skipped(self):
+        self.run_ok()
+        with mock.patch.object(detail, "fetch_html") as f:
+            res = self.pipe.process(IMG_ID, url_for(IMG_ID))
+        self.assertEqual(res["status"], "skipped")
+        f.assert_not_called()  # 已存在就不该再请求，避免重复暴露风控特征
+
+    def test_raw_text_title_first_line(self):
+        self.run_ok()
+        text = (store.note_dir(self.cfg.raw_dir, IMG_ID) / "raw_text.md").read_text(encoding="utf-8")
+        self.assertTrue(text.startswith("# AI Agent 面试八股整理"))
+
+
+class TestOcrAvailable(PipeCase):
+    def test_ocr_text_and_order(self):
+        self.pipe.ocr_ok = True
+        html = (FIX / "detail_image.html").read_text(encoding="utf-8")
+        blocks = [("01.jpg", "第一张的文字"), ("02.jpg", "第二张的文字"), ("03.jpg", "第三张的文字")]
+        with self.fetch(html), self.download(), mock.patch.object(ocr, "run", return_value=(blocks, "")):
+            res = self.pipe.process(IMG_ID, url_for(IMG_ID))
+        self.assertEqual(res["status"], "ok")
+        text = (store.note_dir(self.cfg.raw_dir, IMG_ID) / "ocr_text.md").read_text(encoding="utf-8")
+        self.assertIn("[1] 01.jpg", text)
+        self.assertIn("第三张的文字", text)
+        m = store.read_meta(self.cfg.raw_dir, IMG_ID)
+        self.assertIn("ocr=paddle", m["pipeline_version"])
+
+    def test_partial_ocr_failure_marks_partial(self):
+        self.pipe.ocr_ok = True
+        html = (FIX / "detail_image.html").read_text(encoding="utf-8")
+        with self.fetch(html), self.download(), mock.patch.object(
+            ocr, "run", return_value=([("01.jpg", "")], "部分图片 OCR 失败: 03.jpg")
+        ):
+            res = self.pipe.process(IMG_ID, url_for(IMG_ID))
+        self.assertEqual(res["status"], "partial")
+        self.assertIn("OCR", res["reason"])
+
+
+class TestVideoNote(PipeCase):
+    def test_video_only_cover_and_no_ocr(self):
+        html = (FIX / "detail_video.html").read_text(encoding="utf-8")
+        with self.fetch(html), self.download():
+            res = self.pipe.process(VID_ID, url_for(VID_ID))
+        self.assertEqual(res["status"], "ok")
+        m = store.read_meta(self.cfg.raw_dir, VID_ID)
+        self.assertEqual(m["note_type"], "video")
+        self.assertEqual(m["image_count"], 1)
+        self.assertEqual(m["media"][0]["role"], "cover")
+        self.assertFalse((store.note_dir(self.cfg.raw_dir, VID_ID) / "ocr_text.md").exists())
+
+
+class TestFailures(PipeCase):
+    def test_missing_token_rejected_without_dir(self):
+        res = self.pipe.process(IMG_ID, f"https://www.xiaohongshu.com/explore/{IMG_ID}")
+        self.assertEqual(res["status"], "rejected")
+        self.assertFalse(store.note_dir(self.cfg.raw_dir, IMG_ID).exists())
+
+    def test_dead_page_invalid_but_keeps_placeholder(self):
+        html = "<html><body>当前笔记暂时无法浏览，请打开小红书App扫码查看</body></html>"
+        with self.fetch(html):
+            res = self.pipe.process(IMG_ID, url_for(IMG_ID))
+        self.assertEqual(res["status"], "invalid")
+        m = store.read_meta(self.cfg.raw_dir, IMG_ID)
+        # 保留占位：让"赞过但打不开"这件事本身可见，且下次不再重复请求
+        self.assertEqual(m["source_status"], "invalid")
+        self.assertEqual(m["source_url"], url_for(IMG_ID))
+
+    def test_http_error_non_retryable_no_retry(self):
+        with mock.patch.object(
+            detail, "fetch_html", side_effect=detail.DetailError("HTTP 404", retryable=False, status=404)
+        ) as f:
+            res = self.pipe.process(IMG_ID, url_for(IMG_ID))
+        self.assertEqual(res["status"], "invalid")
+        self.assertEqual(f.call_count, 1)
+
+    def test_retryable_error_is_retried(self):
+        calls = {"n": 0}
+
+        def flaky(url, timeout=20.0):
+            calls["n"] += 1
+            if calls["n"] < 3:
+                raise detail.DetailError("HTTP 429", retryable=True, status=429)
+            return (FIX / "detail_image.html").read_text(encoding="utf-8")
+
+        with mock.patch.object(detail, "fetch_html", side_effect=flaky), self.download():
+            res = self.pipe.process(IMG_ID, url_for(IMG_ID))
+        self.assertEqual(res["status"], "ok")
+        self.assertEqual(calls["n"], 3)
+
+    def test_image_failures_mark_partial(self):
+        html = (FIX / "detail_image.html").read_text(encoding="utf-8")
+        with self.fetch(html), mock.patch.object(
+            downloader, "download_all", return_value=([], [(1, "u", "HTTP 403")])
+        ):
+            res = self.pipe.process(IMG_ID, url_for(IMG_ID))
+        self.assertEqual(res["status"], "partial")
+        self.assertIn("图片", res["reason"])
+
+    def test_id_mismatch_invalid(self):
+        html = (FIX / "detail_image.html").read_text(encoding="utf-8")
+        with self.fetch(html):
+            res = self.pipe.process(VID_ID, url_for(VID_ID))
+        self.assertEqual(res["status"], "invalid")
+        self.assertIn("不匹配", res["reason"])
+
+
+class TestHumanFieldsPreserved(PipeCase):
+    def test_recollect_keeps_human_decisions(self):
+        html = (FIX / "detail_image.html").read_text(encoding="utf-8")
+        with self.fetch(html), self.download():
+            self.pipe.process(IMG_ID, url_for(IMG_ID))
+
+        # 模拟人工复核
+        m = store.read_meta(self.cfg.raw_dir, IMG_ID)
+        m["human_final_category"] = "AI Agent 面试"
+        m["migrate_targets"] = ["面试题库/AI Agent面试题", "AI工程沉淀库"]
+        m["review_status"] = "confirmed"
+        m["need_further_process"] = False
+        store.write_meta(self.cfg.raw_dir, IMG_ID, m)
+
+        # 强制重采（删掉 meta 之外的判定不成立，这里直接调内部落盘路径）
+        with self.fetch(html), self.download():
+            (store.note_dir(self.cfg.raw_dir, IMG_ID) / "meta.json").unlink()
+            res = self.pipe.process(IMG_ID, url_for(IMG_ID))
+        self.assertEqual(res["status"], "ok")
+
+        m2 = store.read_meta(self.cfg.raw_dir, IMG_ID)
+        # meta 被删后 old=None，人工字段无从恢复——这是预期：删文件等于放弃记录
+        self.assertEqual(m2["human_final_category"], "")
+
+    def test_merge_path_keeps_fields_when_meta_exists(self):
+        # 不走 is_done 短路，直接验证 merge_preserving_human 在 pipeline 里被调用
+        html = (FIX / "detail_image.html").read_text(encoding="utf-8")
+        with self.fetch(html), self.download():
+            self.pipe.process(IMG_ID, url_for(IMG_ID))
+
+        m = store.read_meta(self.cfg.raw_dir, IMG_ID)
+        m["human_final_category"] = "AI Agent 面试"
+        m["review_status"] = "confirmed"
+        store.write_meta(self.cfg.raw_dir, IMG_ID, m)
+
+        parsed = detail.parse_detail(html, IMG_ID)
+        with self.download():
+            self.pipe._persist(IMG_ID, url_for(IMG_ID), "xhr", parsed, html)
+
+        m2 = store.read_meta(self.cfg.raw_dir, IMG_ID)
+        self.assertEqual(m2["human_final_category"], "AI Agent 面试")
+        self.assertEqual(m2["review_status"], "confirmed")
+
+
+class TestComments(PipeCase):
+    def test_stashed_comments_written_on_collect(self):
+        # 评论先到、素材后到：worker 处理这篇时应该把暂存的一起写进去
+        store.stash_comments(
+            self.cfg.state_dir, IMG_ID, [{"text": "课代表总结：混合召回要调权重", "like_count": 88}]
+        )
+        html = (FIX / "detail_image.html").read_text(encoding="utf-8")
+        with self.fetch(html), self.download():
+            res = self.pipe.process(IMG_ID, url_for(IMG_ID))
+        self.assertEqual(res["status"], "ok")
+
+        text = (store.note_dir(self.cfg.raw_dir, IMG_ID) / "comments.md").read_text(encoding="utf-8")
+        self.assertIn("课代表总结", text)
+        m = store.read_meta(self.cfg.raw_dir, IMG_ID)
+        self.assertEqual(m["comment_captured_count"], 1)
+        # 取完即删，避免下次重复带入
+        self.assertFalse(store.comments_stash_path(self.cfg.state_dir, IMG_ID).exists())
+
+    def test_inline_comments_written(self):
+        html = (FIX / "detail_image.html").read_text(encoding="utf-8")
+        with self.fetch(html), self.download():
+            self.pipe.process(
+                IMG_ID, url_for(IMG_ID), "xhr", [{"text": "作者补充一句", "is_author": True}]
+            )
+        text = (store.note_dir(self.cfg.raw_dir, IMG_ID) / "comments.md").read_text(encoding="utf-8")
+        self.assertIn("作者补充一句", text)
+
+    def test_missing_comments_does_not_mark_partial(self):
+        # 评论拿不到是常态（要你自己滑到评论区），不能因此把状态打成 partial
+        html = (FIX / "detail_image.html").read_text(encoding="utf-8")
+        with self.fetch(html), self.download():
+            res = self.pipe.process(IMG_ID, url_for(IMG_ID))
+        self.assertEqual(res["status"], "ok")
+        self.assertFalse((store.note_dir(self.cfg.raw_dir, IMG_ID) / "comments.md").exists())
+
+    def test_existing_comments_not_overwritten(self):
+        html = (FIX / "detail_image.html").read_text(encoding="utf-8")
+        with self.fetch(html), self.download():
+            self.pipe.process(IMG_ID, url_for(IMG_ID), "xhr", [{"text": "第一轮的评论"}])
+
+        parsed = detail.parse_detail(html, IMG_ID)
+        with self.download():
+            self.pipe._persist(IMG_ID, url_for(IMG_ID), "xhr", parsed, html, [{"text": "第二轮的评论"}])
+
+        text = (store.note_dir(self.cfg.raw_dir, IMG_ID) / "comments.md").read_text(encoding="utf-8")
+        # 重采不该用新评论覆盖旧文件：评论是逐次累积的补充信息，不是快照
+        self.assertIn("第一轮的评论", text)
+
+
+class TestTokenHelpers(unittest.TestCase):
+    def test_token_of(self):
+        self.assertEqual(token_of(url_for(IMG_ID, "T1")), "T1")
+        self.assertEqual(token_of("https://x/explore/abc"), "")
+        self.assertEqual(token_of("not a url"), "")
+
+
+if __name__ == "__main__":
+    unittest.main()

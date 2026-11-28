@@ -1,0 +1,335 @@
+"""详情页抓取与解析。
+
+依据（PRD §5.3 F1，有实测出处）：
+  笔记详情页 HTML 内嵌 `window.__INITIAL_STATE__`，路径
+  `note.noteDetailMap[note_id].note`，含 desc / imageList / type / tagList /
+  interactInfo / time / user。带 xsec_token 时匿名 GET 即可取，不需要 cookie 或签名。
+
+因此这一层是纯函数式的：html in，dict out。不发请求的部分可以完全离线单测。
+"""
+
+from __future__ import annotations
+
+import json
+import re
+import urllib.error
+import urllib.request
+from typing import Any
+
+DETAIL_URL = "https://www.xiaohongshu.com/explore/{note_id}?xsec_token={token}&xsec_source={source}"
+
+# 桌面 Chrome。不带 UA 的 python-urllib 特征太明显；这不是伪装，是"别用默认值"。
+_UA = (
+    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+)
+
+_STATE_RE = re.compile(r"window\.__INITIAL_STATE__\s*=\s*(.+?)\s*</script>", re.S)
+# 页面失败态：token 过期/笔记私密时服务端会渲染这段话
+_DEAD_MARKERS = (
+    "当前笔记暂时无法浏览",
+    "笔记不存在",
+    "页面不见了",
+    "你访问的页面不见了",
+)
+
+
+class DetailError(Exception):
+    """详情拿不到。retryable 决定 worker 是重试还是直接记 invalid。"""
+
+    def __init__(self, msg: str, retryable: bool = False, status: int | None = None):
+        super().__init__(msg)
+        self.retryable = retryable
+        self.status = status
+
+
+def build_url(note_id: str, token: str, source: str = "pc_user") -> str:
+    from urllib.parse import quote
+
+    return DETAIL_URL.format(note_id=note_id, token=quote(token, safe=""), source=source)
+
+
+# ---------------------------------------------------------------- 抓取
+
+
+def fetch_html(url: str, timeout: float = 20.0) -> str:
+    req = urllib.request.Request(
+        url,
+        headers={
+            "User-Agent": _UA,
+            "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+            "Accept-Language": "zh-CN,zh;q=0.9",
+            "Cache-Control": "no-cache",
+        },
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            raw = resp.read()
+            charset = resp.headers.get_content_charset() or "utf-8"
+            return raw.decode(charset, "replace")
+    except urllib.error.HTTPError as e:
+        # 429/5xx 是"等一下再来"，403/404 是"这篇没了"，处置完全不同。
+        raise DetailError(
+            f"HTTP {e.code}",
+            retryable=e.code in (408, 425, 429) or e.code >= 500,
+            status=e.code,
+        ) from e
+    except (urllib.error.URLError, TimeoutError, OSError) as e:
+        raise DetailError(f"网络错误: {e}", retryable=True) from e
+
+
+# ---------------------------------------------------------------- 解析
+
+
+def extract_state(html: str) -> dict:
+    """从 HTML 里抠出 __INITIAL_STATE__。
+
+    两个坑（都来自参考实现的踩坑记录）：
+      1. 序列化结果里有裸 `undefined`，不是合法 JSON
+      2. 结尾可能带 `;` 或后续脚本，不能直接整体 parse
+    """
+    m = _STATE_RE.search(html or "")
+    if not m:
+        raise DetailError("页面内没有 __INITIAL_STATE__", retryable=False)
+
+    blob = m.group(1).strip()
+    # 去掉尾部分号；只剥右侧，正文里可能出现 `;`
+    blob = blob.rstrip().rstrip(";").strip()
+
+    try:
+        return json.loads(blob)
+    except json.JSONDecodeError:
+        pass
+
+    # 兜底：把 JS 字面量替换成 JSON 合法值。顺序要从长到短，避免 undefined 被拆坏。
+    fixed = re.sub(r"\bundefined\b", "null", blob)
+    fixed = re.sub(r"\bNaN\b", "null", fixed)
+    fixed = re.sub(r"\bInfinity\b", "null", fixed)
+    # 单引号与无引号键：只在 JSON.parse 失败后再试，能过就不用（避免误伤含引号的正文）
+    try:
+        return json.loads(fixed)
+    except json.JSONDecodeError as e:
+        raise DetailError(f"__INITIAL_STATE__ 无法解析: {e}", retryable=False) from e
+
+
+def pick_note(state: dict, note_id: str) -> dict:
+    """取 note 对象。优先按 note_id 精确取，取不到再退回第一个。
+
+    详情页有时把 note 挂在 noteDetailMap 下，有时挂 noteCard；两种都要认。
+    """
+    note_state = state.get("note") or {}
+    detail_map = note_state.get("noteDetailMap") or {}
+
+    node = detail_map.get(note_id)
+    if not isinstance(node, dict) and detail_map:
+        # 服务端偶尔回的不是请求的那个 id（重定向/降级），取第一个并让调用方比对
+        node = next((v for v in detail_map.values() if isinstance(v, dict)), None)
+
+    if isinstance(node, dict):
+        note = node.get("note")
+        if isinstance(note, dict) and note:
+            return note
+
+    # 兜底：某些页面只有 noteCard
+    card = note_state.get("noteCard")
+    if isinstance(card, dict) and card:
+        return card
+
+    raise DetailError("__INITIAL_STATE__ 内没有 note 数据", retryable=False)
+
+
+def _num(v: Any) -> int:
+    """互动数可能是 1234、'1.2万'、'10+'、''。统一成 int，解析不出来就 0。
+
+    宁可记 0，也不要猜 —— 数字被猜错会直接污染后续"按点赞筛选"的判断。
+    """
+    if isinstance(v, (int, float)):
+        return int(v)
+    if not isinstance(v, str):
+        return 0
+    s = v.strip().replace(",", "")
+    if not s:
+        return 0
+    mult = 1
+    if s.endswith("万"):
+        mult, s = 10000, s[:-1]
+    elif s.endswith("亿"):
+        mult, s = 100000000, s[:-1]
+    m = re.match(r"^(\d+(?:\.\d+)?)", s)
+    if not m:
+        return 0
+    return int(float(m.group(1)) * mult)
+
+
+def normalize_type(raw: Any, has_video: bool) -> str:
+    """小红书 type 实际是 'normal'（图文）/ 'video'；长文另有标记。
+
+    'normal' 只是"非视频"的意思，映射成 image 才好读。
+    """
+    t = str(raw or "").lower()
+    if t == "video" or has_video:
+        return "video"
+    if t in ("longtext", "long_text", "article"):
+        return "longtext"
+    return "image"
+
+
+def _image_url(item: dict) -> str:
+    """从 imageList 的一项里挑一张最合适的 URL。
+
+    优先级：urlDefault（web 默认规格）→ urlPre（预览）→ infoList 里任意 http。
+    infoList 有多个规格，取宽度最大的那张——OCR 要的是像素，不是流量。
+    """
+    for k in ("urlDefault", "url_default", "urlPre", "url"):
+        v = item.get(k)
+        if isinstance(v, str) and v.startswith("http"):
+            return v
+
+    best, best_w = "", -1
+    for info in item.get("infoList") or item.get("info_list") or []:
+        if not isinstance(info, dict):
+            continue
+        u = info.get("url")
+        if not isinstance(u, str) or not u.startswith("http"):
+            continue
+        w = _num(info.get("width"))
+        if w > best_w:
+            best, best_w = u, w
+    return best
+
+
+def image_urls(note: dict) -> list[str]:
+    out: list[str] = []
+    for item in note.get("imageList") or note.get("image_list") or []:
+        if isinstance(item, dict):
+            u = _image_url(item)
+            if u and u not in out:
+                out.append(u)
+    return out
+
+
+def video_cover(note: dict) -> str:
+    """视频封面。imageList 第一张通常就是封面。"""
+    urls = image_urls(note)
+    return urls[0] if urls else ""
+
+
+def video_master_url(note: dict) -> str:
+    """视频直链（仅用于记录，一期不下载）。
+
+    一期不做 ASR（N7），存这个字段是为了二期接 ASR 时不必重抓。
+    """
+    media = ((note.get("video") or {}).get("media") or {}).get("stream") or {}
+    for codec in ("h264", "h265", "av1"):
+        arr = media.get(codec)
+        if isinstance(arr, list):
+            for v in arr:
+                u = (v or {}).get("masterUrl") or (v or {}).get("master_url")
+                if isinstance(u, str) and u.startswith("http"):
+                    return u
+    return ""
+
+
+def tags_of(note: dict) -> list[str]:
+    out: list[str] = []
+    for t in note.get("tagList") or note.get("tag_list") or []:
+        name = ""
+        if isinstance(t, str):
+            name = t
+        elif isinstance(t, dict):
+            name = t.get("name") or ""
+        name = name.strip().lstrip("#")
+        if name and name not in out:
+            out.append(name)
+    return out[:20]
+
+
+def title_of(note: dict, desc: str) -> str:
+    """标题：优先显式 title，其次正文首行。
+
+    小红书 web 端标题常为空（正文即标题），此时取首行并截断——
+    不要合成"无标题"，那会让分类器和人工都无从判断。
+    """
+    t = (note.get("title") or "").strip()
+    if t:
+        return t
+    first = (desc or "").strip().split("\n")[0].strip()
+    if not first:
+        return ""
+    # 去掉首行开头连续的话题标签（#话题# 成对形式），它们不是标题
+    first = re.sub(r"^(?:\s*#[^#\n]{1,40}#)+", "", first).strip()
+    return first[:80]
+
+
+def publish_time(note: dict) -> str:
+    """发布时间。time 是毫秒时间戳；个别页面给字符串。"""
+    from datetime import datetime
+
+    raw = note.get("time")
+    if isinstance(raw, (int, float)) and raw > 0:
+        ts = raw / 1000 if raw > 1e11 else raw
+        try:
+            return datetime.fromtimestamp(ts).astimezone().isoformat(timespec="seconds")
+        except (OverflowError, OSError, ValueError):
+            return ""
+    if isinstance(raw, str) and raw.strip():
+        return raw.strip()
+    return ""
+
+
+def parse_detail(html: str, note_id: str) -> dict:
+    """HTML → 归一化 notes。
+
+    返回的 dict 与本层之外的字段名解耦：worker 只认这里的键。
+    """
+    if not (html or "").strip():
+        raise DetailError("空响应", retryable=True)
+
+    state = extract_state(html)
+
+    note = pick_note(state, note_id)
+
+    real_id = str(note.get("noteId") or note.get("note_id") or note_id)
+    if real_id != note_id:
+        # 不静默接受：写错 id 等于把 A 的正文存到 B 的目录里，是最难发现的一类错误
+        raise DetailError(f"详情页 note_id 不匹配（期望 {note_id}，得到 {real_id}）", retryable=False)
+
+    desc = (note.get("desc") or "").strip()
+    interact = note.get("interactInfo") or note.get("interact_info") or {}
+    ntype = normalize_type(note.get("type"), bool(note.get("video")))
+
+    images = image_urls(note)
+    if ntype == "video":
+        # 视频只留封面一张。留全部 imageList 会让 media[] 与 ocr 顺序失去意义。
+        cover = video_cover(note)
+        images = [cover] if cover else []
+
+    user = note.get("user") or {}
+    title = title_of(note, desc)
+
+    if not desc and not title and not images:
+        raise DetailError("解析成功但内容全空（疑似占位页）", retryable=False)
+
+    return {
+        "note_id": real_id,
+        "title": title,
+        "desc": desc,
+        "tags": tags_of(note),
+        "author_nickname": (user.get("nickname") or user.get("nickName") or "").strip(),
+        "note_type": ntype,
+        "publish_time": publish_time(note),
+        "like_count": _num(interact.get("likedCount") or interact.get("liked_count")),
+        "collect_count": _num(interact.get("collectedCount") or interact.get("collected_count")),
+        "comment_count": _num(interact.get("commentCount") or interact.get("comment_count")),
+        "images": images,
+        "video_url": video_master_url(note) if ntype == "video" else "",
+    }
+
+
+def is_dead_page(html: str) -> bool:
+    """判断是否命中"笔记不可浏览"页面。比 HTTP 状态码可靠：这类页面常返回 200。"""
+    if not html:
+        return True
+    if "__INITIAL_STATE__" not in html:
+        return True
+    return any(m in html for m in _DEAD_MARKERS)

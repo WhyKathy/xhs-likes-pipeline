@@ -1,0 +1,329 @@
+"""Worker：串行编排 detail → downloader → OCR → classifier → store。
+
+串行度恒为 1。这不是性能妥协，是 PRD §8.1 的硬约束：并发请求是这个场景下
+最容易被风控识别的特征，而个人使用根本不需要那点吞吐。
+"""
+
+from __future__ import annotations
+
+import threading
+import time
+from pathlib import Path
+from typing import Callable
+from urllib.parse import parse_qs, urlparse
+
+from . import __version__, classifier, detail, downloader, ocr, store
+from .config import Config
+from .queue import Queue
+
+
+class PermanentFailure(Exception):
+    """重试无意义的失败（无 token、缺正文结构）。直接记 invalid。"""
+
+
+def token_of(url: str) -> str:
+    try:
+        q = parse_qs(urlparse(url).query)
+    except ValueError:
+        return ""
+    vals = q.get("xsec_token") or []
+    return vals[0] if vals else ""
+
+
+def source_of(url: str) -> str:
+    try:
+        q = parse_qs(urlparse(url).query)
+    except ValueError:
+        return "pc_user"
+    vals = q.get("xsec_source") or []
+    return vals[0] if vals else "pc_user"
+
+
+class Pipeline:
+    def __init__(
+        self,
+        cfg: Config,
+        queue: Queue,
+        backoff: tuple[float, ...] = (5.0, 15.0, 45.0),
+        enable_ocr: bool = True,
+        enable_llm: bool = True,
+        log: Callable[[str], None] | None = None,
+    ):
+        self.cfg = cfg
+        self.queue = queue
+        self.backoff = backoff
+        self.enable_ocr = enable_ocr
+        self.enable_llm = enable_llm
+        self._log = log or (lambda m: None)
+
+        self.ocr_ok, self.ocr_note = ocr.status() if enable_ocr else (False, "已禁用")
+        self.llm_cfg = classifier.load_config(cfg.state_dir) if enable_llm else classifier.LLMConfig()
+
+    # ------------------------------------------------------------ 快照
+
+    def capability_tag(self) -> str:
+        """写进 pipeline_version。目的是日后能回答"这批 meta 是在什么条件下生成的"。"""
+        o = "paddle" if self.ocr_ok else "none"
+        l = self.llm_cfg.model if self.llm_cfg.configured else "none"
+        return f"{__version__};ocr={o};llm={l}"
+
+    # ------------------------------------------------------------ 单篇
+
+    def process(
+        self,
+        note_id: str,
+        source_url: str,
+        capture_via: str = "xhr",
+        comments: list | None = None,
+    ) -> dict:
+        """处理一篇。返回 {status, reason}。不抛异常——异常一律转成 invalid/partial。
+
+        理由：worker 是长跑循环，一个坏样本不该让整条流水线停住。
+        """
+        if store.is_done(self.cfg.raw_dir, note_id):
+            return {"status": "skipped", "reason": "已存在"}
+
+        token = token_of(source_url)
+        if not token:
+            # 没有 token 就一定打不开详情页（PRD §5.3 F2）。这是可重投的：
+            # 脚本下次打开赞过页可能挖到同一篇的带 token 链接。
+            return {"status": "rejected", "reason": "缺少 xsec_token"}
+
+        try:
+            html = self._fetch(note_id, token, source_of(source_url))
+        except PermanentFailure as e:
+            return self._write_invalid(note_id, source_url, capture_via, str(e))
+        except detail.DetailError as e:
+            return self._write_invalid(note_id, source_url, capture_via, f"详情抓取失败: {e}")
+
+        if detail.is_dead_page(html):
+            return self._write_invalid(note_id, source_url, capture_via, "页面为不可浏览态（删除/私密/token 失效）")
+
+        try:
+            parsed = detail.parse_detail(html, note_id)
+        except detail.DetailError as e:
+            # 解析失败不要丢 HTML：存档后可以改规则重解析，不必重新请求
+            self._archive_only(note_id, html, source_url, capture_via)
+            return self._write_invalid(note_id, source_url, capture_via, f"解析失败: {e}")
+
+        return self._persist(note_id, source_url, capture_via, parsed, html, comments)
+
+    # ------------------------------------------------------------ 抓取
+
+    def _fetch(self, note_id: str, token: str, source: str) -> str:
+        url = detail.build_url(note_id, token, source)
+        last: Exception | None = None
+        for i in range(len(self.backoff) + 1):
+            try:
+                return detail.fetch_html(url)
+            except detail.DetailError as e:
+                last = e
+                if not e.retryable or i >= len(self.backoff):
+                    raise
+                wait = self.backoff[i]
+                self._log(f"  {note_id} 抓取失败（{e}），{wait:g}s 后重试")
+                if wait:
+                    time.sleep(wait)
+        raise detail.DetailError(str(last), retryable=False)
+
+    # ------------------------------------------------------------ 落盘
+
+    def _persist(
+        self,
+        note_id: str,
+        source_url: str,
+        capture_via: str,
+        p: dict,
+        html: str,
+        comments: list | None = None,
+    ) -> dict:
+        root = self.cfg.raw_dir
+        ndir = store.note_dir(root, note_id)
+        ndir.mkdir(parents=True, exist_ok=True)
+
+        # 先读旧 meta：人工字段要在最后 merge 回去，评论数也要能延续
+        old = store.read_meta(root, note_id)
+
+        # 评论可能比素材先到（用户先点开笔记滑了评论区），取出来一起写
+        stashed = store.pop_stashed_comments(self.cfg.state_dir, note_id)
+        if stashed:
+            comments = list(comments or []) + stashed
+
+        store.archive_html(root, note_id, html)
+
+        # ---- 媒体
+        media: list[dict] = []
+        ok_imgs: list[Path] = []
+        partial_reasons: list[str] = []
+
+        if p["images"]:
+            ok_list, bad_list = downloader.download_all(p["images"], store.images_dir(root, note_id))
+            role = "cover" if p["note_type"] == "video" else "image"
+            for idx, path, src in ok_list:
+                rel = path.relative_to(ndir).as_posix()
+                media.append(
+                    {
+                        "file": rel,
+                        "role": role,
+                        "ocr_order": idx if p["note_type"] != "video" else 0,
+                        "source_url": src,
+                    }
+                )
+                if p["note_type"] != "video":
+                    ok_imgs.append(path)
+            if bad_list:
+                partial_reasons.append(f"{len(bad_list)}/{len(p['images'])} 张图片下载失败")
+
+        # ---- OCR
+        ocr_blocks: list[tuple[str, str]] = []
+        ocr_written = 0
+        if p["note_type"] != "video" and ok_imgs:
+            if self.ocr_ok:
+                ocr_blocks, note = ocr.run(ok_imgs)
+                ocr_written = store.write_ocr_text(root, note_id, ocr_blocks)
+                if note:
+                    partial_reasons.append(note)
+                if ocr_written == 0 and not note:
+                    partial_reasons.append("OCR 未识别出文字")
+            else:
+                # OCR 整体不可用是环境问题，不是这篇的问题。记在 pipeline_version 里，
+                # 不把每一条都打成 partial —— 否则 partial 就失去筛选意义了。
+                pass
+        elif p["note_type"] == "video":
+            store.write_ocr_text(root, note_id, [])  # 确保不残留上一轮的 ocr_text.md
+
+        # ---- 分类
+        ocr_text = "\n".join(t for _, t in ocr_blocks)
+        if self.llm_cfg.configured:
+            payload = classifier.build_input(
+                p["title"], p["desc"], p["tags"], ocr_text, p["note_type"]
+            )
+            cat, conf, model_note = classifier.suggest(self.llm_cfg, payload)
+        else:
+            cat, conf, model_note = "", "low", "unconfigured"
+
+        # ---- 评论
+        # 评论只能被动拿到（详情页 HTML 里没有，要走独立分页接口，一期不去要）。
+        # 所以这里的规则是：有就存，没有就算了，绝不因为缺评论把状态打成 partial。
+        cpath = ndir / "comments.md"
+        comment_count = int((old or {}).get("comment_captured_count") or 0)
+        if comments and not cpath.exists():
+            comment_count = store.write_comments(root, note_id, comments)
+
+        # ---- meta
+        meta = store.new_meta(note_id, source_url, capture_via, self.capability_tag())
+        meta.update(
+            {
+                "title": p["title"],
+                "tags": p["tags"],
+                "author_nickname": p["author_nickname"],
+                "note_type": p["note_type"],
+                "publish_time": p["publish_time"],
+                "like_count": p["like_count"],
+                "collect_count": p["collect_count"],
+                "comment_count": p["comment_count"],
+                "comment_captured_count": comment_count,
+                "image_count": len(media),
+                "content_hash": store.content_hash(p["title"], p["desc"]),
+                "source_status": "partial" if partial_reasons else "ok",
+                "media": media,
+                "system_suggest_category": cat,
+                "system_suggest_confidence": conf,
+                "system_suggest_model": model_note,
+                "system_suggest_at": store.now_iso() if model_note != "unconfigured" else "",
+            }
+        )
+        meta = store.merge_preserving_human(old, meta)
+
+        store.write_raw_text(root, note_id, p["title"], p["desc"])
+        store.write_meta(root, note_id, meta)
+
+        self._log(
+            f"  {note_id} → {meta['source_status']} "
+            f"({p['note_type']}, {len(media)} 媒体, ocr={ocr_written} 段, cat={cat or '-'}/{conf})"
+        )
+        return {
+            "status": meta["source_status"],
+            "reason": "; ".join(partial_reasons),
+            "note_type": p["note_type"],
+        }
+
+    def _write_invalid(self, note_id: str, source_url: str, capture_via: str, reason: str) -> dict:
+        """抓不到也建目录、也写 meta。
+
+        保留占位是为了让"这篇我赞过，但现在打不开了"这件事本身可见；
+        直接不落盘的话，它下次还会被扫到、再被请求一次，纯属重复暴露。
+        """
+        root = self.cfg.raw_dir
+        old = store.read_meta(root, note_id)
+        meta = store.new_meta(note_id, source_url, capture_via, self.capability_tag())
+        meta["source_status"] = "invalid"
+        meta = store.merge_preserving_human(old, meta)
+        store.write_meta(root, note_id, meta)
+        self._log(f"  {note_id} → invalid（{reason}）")
+        return {"status": "invalid", "reason": reason}
+
+    def _archive_only(self, note_id: str, html: str, source_url: str, capture_via: str) -> None:
+        try:
+            store.archive_html(self.cfg.raw_dir, note_id, html)
+        except OSError:
+            pass
+
+    # ------------------------------------------------------------ 队列循环
+
+    def run_once(self) -> bool:
+        job = self.queue.claim_next()
+        if not job:
+            return False
+
+        note_id = job["note_id"]
+        attempts = int(job.get("attempts") or 0) + 1
+        try:
+            res = self.process(
+                note_id,
+                job["source_url"],
+                job.get("capture_via") or "xhr",
+                job.get("comments") or [],
+            )
+        except Exception as e:  # 未预期异常：不吞，但要记进队列而不是让线程死掉
+            self._log(f"  {note_id} 处理异常: {e!r}")
+            self.queue.fail(note_id, repr(e), attempts, dead=attempts >= 3)
+            return True
+
+        st = res["status"]
+        if st == "rejected":
+            # 可恢复：链接里可能还没有 token，等脚本下次补
+            self.queue.requeue(note_id, res["reason"], attempts)
+        elif st == "invalid":
+            # 不可恢复（删除/私密/token 失效）。不自动重试，等人工 revive。
+            self.queue.fail(note_id, res["reason"], attempts, dead=True)
+        else:
+            self.queue.finish(note_id, attempts)
+        return True
+
+
+class WorkerThread(threading.Thread):
+    def __init__(self, pipeline: Pipeline, poll_interval: float = 1.0, log=print):
+        super().__init__(name="xhs-worker", daemon=True)
+        self.pipeline = pipeline
+        self.poll_interval = poll_interval
+        self._stop = threading.Event()
+        self._log = log
+        self.processed = 0
+
+    def stop(self) -> None:
+        self._stop.set()
+
+    def run(self) -> None:
+        self._log("[worker] 启动，串行消费队列")
+        while not self._stop.is_set():
+            try:
+                did = self.pipeline.run_once()
+            except Exception as e:
+                self._log(f"[worker] 循环异常: {e!r}")
+                did = False
+            if did:
+                self.processed += 1
+                continue
+            self._stop.wait(self.poll_interval)
+        self._log("[worker] 停止")

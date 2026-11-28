@@ -4,7 +4,50 @@
 
 小红书网页版「赞过」是一份只会增长的列表：不能全文检索、图片里的文字搜不到、不能导出、跟本地知识库完全隔离。这个项目在**本地**搭一条流水线，把赞过的笔记抓成原始素材（正文 / 原图 / OCR 文本），给一条 AI 分类建议，剩下的判断权全部留给人。
 
-**状态：设计定稿，实现进行中。** 设计文档见 [prd.md](./prd.md)，面向使用者的说明页见 [项目主页](https://whykathy.github.io/xhs-likes-pipeline/)。
+**状态：一期已可运行。** 采集链路（脚本旁听 → 详情解析 → 媒体下载 → OCR → 分类建议 → 落盘 → 人工复核字段）已完整实现，90 个 Python 测试 + 24 个脚本测试离线全绿。设计文档见 [prd.md](./prd.md)，说明页见 [项目主页](https://whykathy.github.io/xhs-likes-pipeline/)。
+
+## 快速开始
+
+```bash
+# 1. 启动本地服务（零第三方依赖，只用标准库）
+python3 -m service serve
+
+# 服务会打印接口地址和配对 token，写进 data/state/runtime.json
+# Ctrl-C 停止；队列在 data/state/queue.sqlite，进程重启不丢
+```
+
+```text
+# 2. 装油猴脚本
+Tampermonkey → 添加新脚本 → 粘贴 userscript/xhs-likes.user.js 全文 → 保存
+```
+
+3. 打开小红书网页版「赞过」页（`/user/profile/xxx?tab=likes`），**自己往下滚**。脚本只旁听页面自己发出的请求，不主动发请求、不主动滚动。
+
+右下角会出现一个小徽章：「新收 N · 待发 M · 已入库 K」。入库结果在 `data/raw/note_{id}/`。
+
+可选增强：
+
+```bash
+pip install -r requirements-ocr.txt     # 图片 OCR
+export PIPE_LLM_API_KEY=sk-...          # LLM 分类建议（OpenAI 兼容接口）
+export PIPE_LLM_BASE_URL=https://api.openai.com/v1
+export PIPE_LLM_MODEL=gpt-4o-mini
+```
+
+```bash
+python3 -m service doctor    # 环境自检：写权限、OCR、LLM、端口、队列、已采数量
+python3 -m service stats     # 队列统计
+python3 -m service dead      # 列出失效条目（笔记被删/私密）
+python3 -m service revive    # 重新排队失效条目
+python3 -m service reparse   # 改了解析规则后，用存档 HTML 就地回填，不重新请求站点
+```
+
+跑测试：
+
+```bash
+python3 -m unittest discover -s tests -t .   # 90 个，全离线，不需要登录
+node tests/userscript.test.mjs               # 24 个，用 vm 模拟页面环境
+```
 
 ---
 
@@ -97,22 +140,33 @@
 
 `migrate_targets` 是数组，一条素材可以同时沉淀到多个知识库目录。
 
-## 目录结构（规划）
+## 代码结构
 
 ```text
 xhs-likes-pipeline/
-├─ prd.md                     # 设计文档（含数据契约、验收标准、待决事项）
-├─ docs/index.html            # 项目主页（GitHub Pages）
-├─ userscript/                # Tampermonkey 脚本（M2）
-└─ service/                   # 本地服务（M1）
-   ├─ api/                    #   HTTP 接口 + 幂等入队 + 本机配对鉴权
-   ├─ worker/                 #   单消费者串行处理
-   ├─ detail/                 #   详情页 HTML 拉取 + __INITIAL_STATE__ 解析
-   ├─ downloader/             #   媒体直链下载
-   ├─ ocr/                    #   PaddleOCR
-   ├─ classifier/             #   LLM 分类建议
-   └─ store/                  #   目录约定 + meta 原子写
+├─ userscript/xhs-likes.user.js   # 油猴脚本：旁听 + 挖掘 + 投递（单文件，无构建）
+├─ service/                       # 本地服务：纯标准库，无第三方依赖
+│  ├─ cli.py                      #   serve / doctor / stats / dead / revive / reparse
+│  ├─ httpapi.py                  #   /ping /v1/ingest /v1/jobs /v1/comments /v1/revive
+│  ├─ queue.py                    #   SQLite 持久队列，claim_next 用 BEGIN IMMEDIATE
+│  ├─ worker.py                   #   单消费者（串行度恒为 1），编排下面四个
+│  ├─ detail.py                   #   GET 详情页 → __INITIAL_STATE__ → 归一字段
+│  ├─ downloader.py               #   媒体直链下载，单张失败不影响其它
+│  ├─ ocr.py                      #   PaddleOCR 适配，缺依赖时降级而非报错
+│  ├─ classifier.py               #   LLM 分类建议，拿不准就返回空 + low
+│  └─ store.py                    #   目录契约 + meta 原子写 + 字段校验
+├─ tests/
+│  ├─ fixtures/                   #   两份模拟详情页 HTML（图文 / 视频）
+│  ├─ test_detail.py              #   解析层：字段归一、id 校验、坏 JSON
+│  ├─ test_store.py               #   契约层：路径校验、原子写、人工字段保留
+│  ├─ test_pipeline.py            #   全链路（fixture 驱动，不联网）
+│  ├─ test_api.py                 #   接口层：真起服务，测鉴权与幂等
+│  └─ userscript.test.mjs         #   脚本层：vm 里跑，测挖掘与投递
+├─ data/                          # 采集产物（gitignore）
+└─ prd.md                         # 设计文档
 ```
+
+服务端**没有任何第三方依赖**，这是刻意的：这个项目最容易失败的地方在环境配置，不在代码。一个「装不上 paddle 就跑不起来」的采集工具，实际上等于跑不起来。OCR 缺依赖时只降级，`pipeline_version` 记 `ocr=none`，不把每条素材都打成 `partial`。
 
 ## 参考实现
 
@@ -126,6 +180,20 @@ xhs-likes-pipeline/
 | [chubbyguan/chubbyskills](https://github.com/chubbyguan/chubbyskills) | 二期：多平台内容入知识库的组织方式 |
 
 另有一些项目（`Spider_XHS`、`RedCrack` 等）走的是复现 `x-s` 签名的路线。本项目**不采用**——它需要跟着前端 JS 一起改，维护成本远高于收益，也越过了本项目的合规红线。
+
+**许可注意**：Social-favboard 与 xiaohongshu-importer 均为 MIT，本项目借鉴其技术路径并重写实现；**XHS-Downloader 是 GPL-3.0，只做了行为层面的交叉验证，未复制任何代码**——把 GPL 代码并进 MIT 项目会让整个仓库连带受 GPL 约束。
+
+## 已知限制
+
+这些是当前实现的真实边界，不是待办清单：
+
+| 限制 | 说明 |
+| --- | --- |
+| 评论只能被动拿到 | 详情页 HTML 里没有评论，它是独立分页接口。一期不主动去要（要模拟滚动+翻页，风控暴露与收益不成比例）。你自己滑到评论区时，旁听会把请求捡下来。**字段映射是尽力而为，没在真实响应上验证过**——所以它缺了不会影响 `source_status`，也不会阻塞任何流程 |
+| 图片下载未设 Referer | 两个参考实现都没设，说明 CDN 不校验来源。如果哪天开始校验，特征是「正文成功、图片全 403」，worker 会落到 `partial` |
+| 无管理界面 | 人工复核直接改 `meta.json`。这是一期明确的范围外，不是遗漏 |
+| OCR 需要自备环境 | PaddleOCR 在 Apple Silicon 上的安装有坑，先看官方文档。不装不影响采集 |
+| 一个浏览器窗口 | 旁听靠页面自身请求触发，多开标签页会各投各的，靠服务端幂等收敛，不会重复落盘 |
 
 ## 隐私
 
@@ -148,12 +216,15 @@ cookie / a1 / web_session 相关文件
 
 | 阶段 | 内容 | 状态 |
 | --- | --- | --- |
-| M0 | spike：图片直链是否只需 `Referer`；弹层 DOM 可取正文/图/首屏评论 | 待做 |
-| M1 | 骨架：目录契约、幂等 ingest、SQLite 持久队列（fixture 驱动） | 待做 |
-| M2 | userscript + 弹层采集（含视频分支与评论摘要） | 待做 |
-| M3 | OCR + LLM 分类建议 | 待做 |
-| M4 | 人工复核辅助 + 验收 | 待做 |
-| M5 | 汇总入库：不可变卡片 + 每目录索引 | 待做 |
+| M0 | spike：图片直链是否只需 `Referer`；详情页是否匿名可取 | 已由两个开源实现交叉确认 |
+| M0' | 在真实账号上验证一次：旁听能挖到 token 对 | **待你验证**（唯一需要真环境的一步） |
+| M1 | 骨架：目录契约、幂等 ingest、SQLite 持久队列、worker | 完成 |
+| M2 | userscript：旁听注入 + 通用挖掘 + 垃圾过滤 + 积压重发 | 完成 |
+| M3 | 详情解析 + 媒体下载 + OCR + LLM 分类建议 | 完成（OCR/LLM 需自备环境） |
+| M4 | 人工复核辅助 + 验收 | 部分：字段与状态机已就绪，`/v1/dead`、`revive`、`reparse` 可用；无管理界面（一期不做） |
+| M5 | 汇总入库：不可变卡片 + 每目录索引（G-C） | 未开始（二期） |
+
+M0' 为什么还留着：F1（详情页 HTML 含 `__INITIAL_STATE__`，带 token 匿名可取）和 F2（卡片 href 无 token、token 只在接口响应里）都是**别人的实测结论**，我用 fixture 把解析逻辑写完了，但没在你账号上跑过一次真实采集。这一步只能你来做。
 
 ## License
 

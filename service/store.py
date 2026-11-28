@@ -1,0 +1,350 @@
+"""存储层：目录约定、meta 原子写、字段校验。
+
+这一层是整个流水线的契约中心。它只做三件事：
+  1. 决定文件落在哪（目录布局）
+  2. 保证写入不会产生半个文件（原子写）
+  3. 拒绝不合法的字段（校验前置于落盘）
+
+不删除任何已有素材：抓取失败只改 source_status，目录保留。
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import re
+import tempfile
+from datetime import datetime
+from pathlib import Path
+from typing import Any
+
+SCHEMA_VERSION = 3
+
+# note_id 在小红书是 24 位十六进制。放宽到 16–32 位，避免个别形态被误拒。
+NOTE_ID_RE = re.compile(r"^[0-9a-f]{16,32}$", re.I)
+
+# 目标路径：A / A/B / A/B/C，相对、无穿越。
+_SEG_BAD = re.compile(r'[<>:"|?*\x00-\x1f]')
+_MAX_DEPTH = 3
+
+
+class ValidationError(ValueError):
+    """字段不合法。调用方应把它转成 400 / rejected，而不是吞掉。"""
+
+
+def now_iso() -> str:
+    """本地时区的 ISO8601，带偏移。meta 是给人看的，不应该全是 UTC。"""
+    return datetime.now().astimezone().isoformat(timespec="seconds")
+
+
+def validate_note_id(note_id: str) -> str:
+    if not isinstance(note_id, str) or not NOTE_ID_RE.match(note_id):
+        raise ValidationError(f"note_id 非法: {note_id!r}（应为 16–32 位十六进制）")
+    return note_id.lower()
+
+
+def validate_target(target: str) -> str:
+    """校验单个迁移目标。合法则原样返回，不合法抛 ValidationError。
+
+    规则见 PRD §6.4：不允许绝对路径、穿越、协议头、盘符。
+    """
+    if not isinstance(target, str) or not target.strip():
+        raise ValidationError("迁移目标不能是空字符串")
+    if target != target.strip():
+        # 不静默 strip：路径段内部的空格是合法的（"AI Agent面试题"），
+        # 首尾空格几乎都是手滑，悄悄改掉会让人以为写的是另一个目录
+        raise ValidationError(f"迁移目标首尾不允许空格: {target!r}")
+    t = target
+
+    if t.startswith("/") or t.endswith("/"):
+        raise ValidationError(f"迁移目标不能以 / 开头或结尾: {target!r}")
+    if t.startswith("\\") or t.endswith("\\"):
+        raise ValidationError(f"迁移目标不能以反斜杠开头或结尾: {target!r}")
+    if "~" in t or ".." in t:
+        raise ValidationError(f"迁移目标不能含 ~ 或 ..: {target!r}")
+    if "://" in t or re.match(r"^[a-zA-Z]:", t):
+        raise ValidationError(f"迁移目标不能含协议头或盘符: {target!r}")
+    if _SEG_BAD.search(t):
+        raise ValidationError(f"迁移目标含非法字符: {target!r}")
+
+    parts = t.split("/")
+    if len(parts) > _MAX_DEPTH:
+        raise ValidationError(f"迁移目标层级不得超过 {_MAX_DEPTH} 层: {target!r}")
+    for p in parts:
+        if not p.strip():
+            raise ValidationError(f"迁移目标含空路径段: {target!r}")
+        if p != p.strip():
+            raise ValidationError(f"路径段首尾不允许空格: {target!r}")
+        if p in (".", ".."):
+            raise ValidationError(f"迁移目标含 . 或 ..: {target!r}")
+    return t
+
+
+def validate_targets(targets: Any) -> list[str]:
+    """整组校验：任一项不合法就整体拒绝，不做静默丢弃（PRD §6.4）。"""
+    if targets is None:
+        return []
+    if not isinstance(targets, list):
+        raise ValidationError("migrate_targets 必须是数组")
+    out: list[str] = []
+    for t in targets:
+        v = validate_target(t)
+        if v not in out:  # 去重但保序
+            out.append(v)
+    return out
+
+
+def content_hash(title: str, desc: str) -> str:
+    """正文指纹。只算标题 + 正文，不掺图片 URL —— 直链签名会变，掺进去会让 hash 无谓抖动。"""
+    h = hashlib.sha256()
+    h.update((title or "").encode("utf-8"))
+    h.update(b"\x00")
+    h.update((desc or "").encode("utf-8"))
+    return "sha256:" + h.hexdigest()
+
+
+def note_dir(root: Path, note_id: str) -> Path:
+    return Path(root) / f"note_{note_id}"
+
+
+def images_dir(root: Path, note_id: str) -> Path:
+    return note_dir(root, note_id) / "images"
+
+
+def atomic_write_text(path: Path, text: str, encoding: str = "utf-8") -> None:
+    """先写同目录临时文件再 os.replace。
+
+    直接 open(w) 时若进程被杀，会留下半个文件；而半个 meta.json 比没有 meta.json 更糟 ——
+    下次启动无法区分"新条目"和"写坏了的老条目"，幂等判定会失效。
+    """
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=str(path.parent), prefix=".tmp_", suffix=path.suffix)
+    try:
+        with os.fdopen(fd, "w", encoding=encoding, newline="\n") as f:
+            f.write(text)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def atomic_write_bytes(path: Path, data: bytes) -> None:
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=str(path.parent), prefix=".tmp_", suffix=path.suffix)
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(data)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def write_meta(root: Path, note_id: str, meta: dict) -> Path:
+    p = note_dir(root, note_id) / "meta.json"
+    atomic_write_text(p, json.dumps(meta, ensure_ascii=False, indent=2) + "\n")
+    return p
+
+
+def read_meta(root: Path, note_id: str) -> dict | None:
+    p = note_dir(root, note_id) / "meta.json"
+    if not p.exists():
+        return None
+    try:
+        return json.loads(p.read_text(encoding="utf-8"))
+    except (json.JSONDecodeError, OSError):
+        # meta 坏了不能当成"已存在"跳过，否则这篇永远补不回来。
+        return None
+
+
+def is_done(root: Path, note_id: str) -> bool:
+    """幂等判定的唯一依据：目录存在且 meta 可解析。
+
+    不看 source_status —— 抓失败（invalid）也算处理过，重跑要显式触发，
+    否则每次打开赞过页都会对同一批失效笔记重复请求，纯属给风控送特征。
+    """
+    meta = read_meta(root, note_id)
+    return bool(meta and meta.get("note_id") == note_id)
+
+
+def new_meta(
+    note_id: str,
+    source_url: str,
+    capture_via: str = "xhr",
+    pipeline_version: str = "",
+) -> dict:
+    """按 §6.2 的字段顺序初始化。字段顺序固定，便于人工 diff 与 review 时一眼扫完。"""
+    return {
+        "schema_version": SCHEMA_VERSION,
+        "note_id": note_id,
+        "source_url": source_url,
+        "capture_time": now_iso(),
+        "title": "",
+        "tags": [],
+        "author_nickname": "",
+        "note_type": "image",
+        "publish_time": "",
+        "like_count": 0,
+        "collect_count": 0,
+        "comment_count": 0,
+        "comment_captured_count": 0,
+        "image_count": 0,
+        "content_hash": "",
+        "source_status": "pending",
+        "capture_via": capture_via,
+        "media": [],
+        "system_suggest_category": "",
+        "system_suggest_confidence": "low",
+        "system_suggest_model": "",
+        "system_suggest_at": "",
+        "human_final_category": "",
+        "human_updated_at": "",
+        "review_status": "pending",
+        "migrate_targets": [],
+        "need_further_process": True,
+        "pipeline_version": pipeline_version,
+    }
+
+
+# 人工字段在流水线重跑时必须原样保留，否则一次重采就把人的判断抹掉了。
+HUMAN_FIELDS = (
+    "human_final_category",
+    "human_updated_at",
+    "review_status",
+    "migrate_targets",
+    "need_further_process",
+)
+
+
+def merge_preserving_human(old: dict | None, fresh: dict) -> dict:
+    """重采时保留人工字段。这是"人可以随时重跑"的前提。"""
+    if not old:
+        return fresh
+    for k in HUMAN_FIELDS:
+        if k in old:
+            fresh[k] = old[k]
+    return fresh
+
+
+def write_raw_text(root: Path, note_id: str, title: str, desc: str) -> None:
+    """raw_text.md：首行是标题，空行后是正文。
+
+    标题单独一行而不是拼进正文，是因为二期提取卡片时要把标题当 heading，
+    拼在一起就得靠猜哪一行是标题。
+    """
+    body = (desc or "").strip()
+    text = f"# {title.strip()}\n\n{body}\n" if title.strip() else f"{body}\n"
+    atomic_write_text(note_dir(root, note_id) / "raw_text.md", text)
+
+
+def write_ocr_text(root: Path, note_id: str, blocks: list[tuple[str, str]]) -> int:
+    """blocks: [(文件名, 文本)]。按 media 顺序拼接，并保留文件名对应关系（PRD §8.4）。
+
+    返回写入的块数。0 表示全部为空，此时不生成文件 —— 一个全空的 ocr_text.md
+    会让下游误以为"OCR 跑过且没文字"，与"没跑 OCR"是两件事。
+    """
+    usable = [(f, t) for f, t in blocks if t and t.strip()]
+    if not usable:
+        p = note_dir(root, note_id) / "ocr_text.md"
+        if p.exists():
+            p.unlink()  # 上一轮有、这一轮没识别出东西，删掉避免误导
+        return 0
+    parts = []
+    for i, (fname, text) in enumerate(usable, 1):
+        parts.append(f"## [{i}] {fname}\n\n{text.strip()}\n")
+    atomic_write_text(note_dir(root, note_id) / "ocr_text.md", "\n".join(parts))
+    return len(usable)
+
+
+def write_comments(root: Path, note_id: str, comments: list[dict]) -> int:
+    if not comments:
+        return 0
+    lines = ["# 评论摘要", ""]
+    for c in comments:
+        who = c.get("author") or "匿名"
+        like = c.get("like_count") or 0
+        tag = "（作者）" if c.get("is_author") else ("（置顶）" if c.get("is_pinned") else "")
+        lines.append(f"- **{who}**{tag} · {like} 赞：{(c.get('text') or '').strip()[:300]}")
+    atomic_write_text(note_dir(root, note_id) / "comments.md", "\n".join(lines) + "\n")
+    return len(comments)
+
+
+# ---------------------------------------------------------------- 评论暂存
+#
+# 评论的到达顺序无法控制：用户可能先点开笔记滑评论区（此时素材还没采），
+# 也可能先采完再点开。前者只能先存着，等 worker 处理这篇时一起写。
+
+
+def comments_stash_path(state_dir: Path, note_id: str) -> Path:
+    return Path(state_dir) / "comments" / f"{note_id}.json"
+
+
+def stash_comments(state_dir: Path, note_id: str, comments: list[dict]) -> int:
+    p = comments_stash_path(state_dir, note_id)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    atomic_write_text(p, json.dumps(comments[:20], ensure_ascii=False, indent=2) + "\n")
+    return len(comments[:20])
+
+
+def pop_stashed_comments(state_dir: Path, note_id: str) -> list[dict]:
+    """取出并删除。取完就删：评论是"能拿到就存"的补充信息，不是必须补齐的东西。"""
+    p = comments_stash_path(state_dir, note_id)
+    if not p.exists():
+        return []
+    try:
+        data = json.loads(p.read_text(encoding="utf-8"))
+        return data if isinstance(data, list) else []
+    except (json.JSONDecodeError, OSError):
+        return []
+    finally:
+        try:
+            p.unlink()
+        except OSError:
+            pass
+
+
+def clear_stash(state_dir: Path, note_id: str) -> None:
+    p = comments_stash_path(state_dir, note_id)
+    try:
+        p.unlink()
+    except OSError:
+        pass
+
+
+def archive_html(root: Path, note_id: str, html: str) -> None:
+    """存原始 HTML（gzip）。
+
+    解析规则一定会改（小红书改版是常态），存下来就能就地重解析，
+    不必重新请求 —— 重请求等于重新暴露一次风控特征。
+    """
+    import gzip
+
+    atomic_write_bytes(
+        note_dir(root, note_id) / "detail.html.gz",
+        gzip.compress(html.encode("utf-8"), compresslevel=6),
+    )
+
+
+def read_archived_html(root: Path, note_id: str) -> str | None:
+    import gzip
+
+    p = note_dir(root, note_id) / "detail.html.gz"
+    if not p.exists():
+        return None
+    try:
+        return gzip.decompress(p.read_bytes()).decode("utf-8", "replace")
+    except (OSError, EOFError):
+        return None

@@ -252,7 +252,7 @@
 <header id="top">
   <div class="wrap hero">
     <div>
-      <div class="eyebrow">个人自动化工具 · 设计定稿</div>
+      <div class="eyebrow">个人自动化工具 · 一期已可运行</div>
       <h1>把赞过的笔记，<br>搬回<em>自己的知识库</em></h1>
       <p class="lede">
         小红书「赞过」是一份只增不减的列表：搜不了、导不出、图片里的文字更是搜不到。
@@ -325,18 +325,18 @@
     <div class="flow">
       <div class="step">
         <div class="n">1</div>
-        <h4>扫描增量</h4>
-        <p>读卡片上的 note_id 与完整链接（含 <code>xsec_token</code>），已处理的跳过。</p>
+        <h4>旁听列表</h4>
+        <p>页面自己发出的接口响应被抄一份，从里面挖出 <code>note_id</code> 与 <code>xsec_token</code>。</p>
       </div>
       <div class="step">
         <div class="n">2</div>
-        <h4>点开弹层</h4>
-        <p>读完正文、图片直链、首屏评论，整批推给本地服务。</p>
+        <h4>整批投递</h4>
+        <p>攒批推到本机服务受理即返回；没连上就留着下次补发。</p>
       </div>
       <div class="step">
         <div class="n">3</div>
         <h4>串行处理</h4>
-        <p>幂等入队 → 下图 → OCR → LLM 出分类建议与置信度，落 meta.json。</p>
+        <p>幂等入队 → 取详情页 HTML → 下图 → OCR → LLM 出分类建议，落 meta.json。</p>
       </div>
       <div class="step gate">
         <div class="n">4</div>
@@ -365,12 +365,13 @@
       <div class="panel">
         <div class="ph"><b>浏览器侧</b><span>有登录态</span></div>
         <ul>
-          <li>扫描「赞过」卡片</li>
-          <li>增量判定与停止条件</li>
-          <li>读弹层 DOM：正文 / 图片直链 / 首屏评论</li>
-          <li>批次投递 + 指数退避重试</li>
+          <li>注入主世界，旁听页面自身的 <code>fetch</code> / XHR</li>
+          <li>通用挖掘：任何一层同时有 note_id 与 xsec_token</li>
+          <li>垃圾占位卡过滤（举报页脚 / ｜…｜ 结构）</li>
+          <li>批次投递 + 指数退避 + 积压重发</li>
         </ul>
         <ul class="no">
+          <li>不发任何请求到小红书</li>
           <li>不做 OCR</li>
           <li>不做分类</li>
           <li>不写本地文件</li>
@@ -381,7 +382,7 @@
         <ul>
           <li>幂等入队（SQLite，重启不丢）</li>
           <li>单消费者串行编排</li>
-          <li>静态图下载（带 Referer）</li>
+          <li>静态图下载（直链普通 GET，不带凭证）</li>
           <li>OCR → LLM 分类建议</li>
         </ul>
         <ul class="no">
@@ -512,17 +513,22 @@
       <span class="sec-num">06</span>
       <div>
         <h2>路线图</h2>
-        <p>当前处于设计定稿阶段，代码按里程碑推进。</p>
+        <p>采集链路已实现，本地可跑通；真实账号的首次全量采集还没验过。</p>
       </div>
     </div>
     <div class="road">
-      <div class="row"><span class="m">M0</span><span class="d">spike：确认图片直链是否只需 Referer；弹层 DOM 能否取到正文/图/首屏评论</span><span class="s">待做</span></div>
-      <div class="row"><span class="m">M1</span><span class="d">骨架：目录契约、幂等 ingest、SQLite 持久队列（fixture 驱动，不连真站）</span><span class="s">待做</span></div>
-      <div class="row"><span class="m">M2</span><span class="d">userscript + 弹层采集，含视频分支与评论摘要</span><span class="s">待做</span></div>
-      <div class="row"><span class="m">M3</span><span class="d">PaddleOCR + LLM 分类建议</span><span class="s">待做</span></div>
-      <div class="row"><span class="m">M4</span><span class="d">人工复核辅助与验收（14 条可测标准）</span><span class="s">待做</span></div>
-      <div class="row"><span class="m">M5</span><span class="d">汇总入库：不可变卡片 + 每目录可重算索引</span><span class="s">待做</span></div>
+      <div class="row done"><span class="m">M0</span><span class="d">spike：图片直链是否只需 Referer；详情页能否匿名取到 __INITIAL_STATE__</span><span class="s">已确认</span></div>
+      <div class="row"><span class="m">M0'</span><span class="d">真账号验证一次：旁听能否挖到 note_id 与 xsec_token 的配对</span><span class="s">待验证</span></div>
+      <div class="row done"><span class="m">M1</span><span class="d">骨架：目录契约、幂等 ingest、SQLite 持久队列、worker 单消费者</span><span class="s">完成</span></div>
+      <div class="row done"><span class="m">M2</span><span class="d">油猴脚本：主世界旁听注入、通用挖掘、垃圾过滤、积压重发</span><span class="s">完成</span></div>
+      <div class="row done"><span class="m">M3</span><span class="d">详情解析 + 媒体下载 + OCR + LLM 分类建议（缺环境自动降级）</span><span class="s">完成</span></div>
+      <div class="row"><span class="m">M4</span><span class="d">人工复核：状态机与 dead/revive/reparse 已就绪，无管理界面</span><span class="s">部分</span></div>
+      <div class="row"><span class="m">M5</span><span class="d">汇总入库：不可变卡片 + 每目录可重算索引（二期）</span><span class="s">未开始</span></div>
     </div>
+    <p style="margin-top:18px;font-size:12.5px;color:var(--muted);line-height:1.9">
+      114 个测试全部离线运行：90 项 Python（契约 / 解析 / 队列 / 接口 / 全链路 fixture）+
+      24 项脚本（vm 里模拟页面环境，验证挖掘与投递）。不需要登录，也不请求真实站点。
+    </p>
   </div>
 </section>
 

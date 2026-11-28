@@ -1,0 +1,95 @@
+"""运行配置：路径、端口、配对 token。
+
+端口段用 27180–27185（Social-favboard 用 27123–27128，避开它的段，
+这样两个工具同时开着也不会互相抢端口）。
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import secrets
+import socket
+from pathlib import Path
+
+APP_ID = "xhs-likes-pipeline"
+PORT_RANGE = range(27180, 27186)
+MAX_BATCH_ITEMS = 300
+
+
+class Config:
+    def __init__(self, data_dir: Path | None = None):
+        env = os.environ.get("PIPE_DATA_DIR")
+        self.data_dir = Path(data_dir or env or Path.cwd() / "data").resolve()
+        self.raw_dir = self.data_dir / "raw"
+        self.state_dir = self.data_dir / "state"
+        self.queue_db = self.state_dir / "queue.sqlite"
+        self.runtime_file = self.state_dir / "runtime.json"
+        self.token = ""
+
+    def ensure(self) -> "Config":
+        self.raw_dir.mkdir(parents=True, exist_ok=True)
+        self.state_dir.mkdir(parents=True, exist_ok=True)
+        return self
+
+
+def load_or_create_token(cfg: Config) -> str:
+    """配对 token 落盘在 data/state/runtime.json。
+
+    为什么要 token：本机端口对任何本地进程可见。不校验等于给所有本机程序
+    开了一个"往你的私有素材库写东西"的入口。
+    """
+    cfg.ensure()
+    if cfg.runtime_file.exists():
+        try:
+            data = json.loads(cfg.runtime_file.read_text(encoding="utf-8"))
+            tok = data.get("token")
+            if isinstance(tok, str) and len(tok) >= 16:
+                cfg.token = tok
+                return tok
+        except (json.JSONDecodeError, OSError):
+            pass
+
+    tok = secrets.token_urlsafe(24)
+    cfg.token = tok
+    data = {"app": APP_ID, "token": tok, "port": None}
+    from . import store
+
+    store.atomic_write_text(
+        cfg.runtime_file, json.dumps(data, ensure_ascii=False, indent=2) + "\n"
+    )
+    return tok
+
+
+def save_port(cfg: Config, port: int) -> None:
+    data = {"app": APP_ID, "token": cfg.token, "port": port}
+    from . import store
+
+    store.atomic_write_text(
+        cfg.runtime_file, json.dumps(data, ensure_ascii=False, indent=2) + "\n"
+    )
+
+
+def _port_free(host: str, port: int) -> bool:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        try:
+            s.bind((host, port))
+            return True
+        except OSError:
+            return False
+
+
+def pick_port(host: str = "127.0.0.1", preferred: int | None = None) -> int:
+    """在端口段里挑一个空闲端口。显式指定优先，其次按段顺序。
+
+    只绑 127.0.0.1，不绑 0.0.0.0 —— 这是本地服务，没有理由让局域网能访问。
+    """
+    if preferred:
+        if _port_free(host, preferred):
+            return preferred
+        raise RuntimeError(f"端口 {preferred} 被占用")
+    for p in PORT_RANGE:
+        if _port_free(host, p):
+            return p
+    raise RuntimeError(f"{PORT_RANGE.start}–{PORT_RANGE.stop - 1} 端口段全部被占用")

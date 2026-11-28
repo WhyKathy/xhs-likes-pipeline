@@ -1,0 +1,10 @@
+# 必需的第三方依赖：没有。
+#
+# 本地服务（service/）只使用 Python 3.10+ 标准库：http.server、sqlite3、
+# urllib、gzip、json。这样做的原因是这个项目最容易失败的地方在环境配置，
+# 不在代码本身——一个"装不上 paddle 就跑不起来"的采集工具，实际上等于跑不起来。
+#
+# 可选增强见 requirements-ocr.txt。LLM 分类走 OpenAI 兼容的 HTTP 接口，
+# 用 urllib 直接发请求，不需要 SDK。
+#
+# 开发（仅运行测试时需要）：Python 3.10+ 自带的 unittest；油猴脚本测试需要 Node 18+。
