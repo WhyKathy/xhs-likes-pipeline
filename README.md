@@ -197,7 +197,7 @@ xhs-likes-pipeline/
 
 ## 隐私
 
-仓库里只有代码。以下内容由 `.gitignore` + `pre-commit` 钩子双层拦截，绝不提交：
+仓库里只有代码。以下内容由 `.gitignore` + `.githooks/pre-commit` 双层拦截，绝不提交：
 
 ```text
 data/            # 全部采集素材（正文、图片、OCR、meta、评论）
@@ -205,6 +205,14 @@ data/            # 全部采集素材（正文、图片、OCR、meta、评论）
 .env  .env.*     # 环境与密钥
 cookie / a1 / web_session 相关文件
 ```
+
+钩子要手动启用一次——git 的设计里钩子不随仓库分发，所以只能你本地装：
+
+```bash
+git config core.hooksPath .githooks
+```
+
+装了之后，`git add -f data/raw/xxx/meta.json` 会被直接拒绝提交。`.gitignore` 只是「默认不跟踪」，一句 `-f` 就能绕过；而这类失误不可逆——一旦 push 到公开仓库，素材和 cookie 就进了别人的 clone。
 
 `data/` 下的 `meta.json` 含人工分类与迁移记录，`comments.md` 含他人 UGC —— 这两类最容易在截图、贴代码、提 issue 时误带出去，提交前请自查。
 

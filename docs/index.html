@@ -345,7 +345,7 @@
       </div>
       <div class="step">
         <div class="n">5</div>
-        <h4>汇总入库</h4>
+        <h4>汇总入库 <span style="font-weight:400;font-size:11px;color:var(--muted)">二期</span></h4>
         <p>不可变卡片 + 每个目录一份可重算索引，写进 Obsidian。</p>
       </div>
     </div>
@@ -405,9 +405,14 @@
       </div>
     </div>
     <p class="arch-note">
-      为什么取数放在浏览器里：小红书的业务接口要 <code>x-s</code> / <code>x-t</code> / <code>x-s-common</code> 三个签名头，
+      为什么「列表」必须在浏览器里取：小红书的业务接口要 <code>x-s</code> / <code>x-t</code> / <code>x-s-common</code> 三个签名头，
       签名由前端 JS 现场计算，输入含请求路径、请求体和 <code>a1</code> cookie。后端裸请求要么复现整套混淆算法（逆向，且一改就失效），
-      要么走不通；脚本里 <code>fetch</code> 同源接口同样不会自动带签名。唯一零逆向的路径是读已经渲染好的 DOM。
+      要么走不通；脚本里 <code>fetch</code> 同源接口同样不会自动带签名。所以脚本一个请求都不发，
+      只去读页面自己已经拿到的响应。<code>note_id</code> 与 <code>xsec_token</code> 就藏在那里面。
+      <br><br>
+      为什么「正文」可以在后端取：详情页 HTML 里内嵌了 <code>window.__INITIAL_STATE__</code>，
+      带 <code>xsec_token</code> 时匿名 GET 就能拿到完整的正文、图片列表、互动数，
+      不需要 cookie、不需要签名。既然结构化 JSON 就在页面里，就没有理由再解析 DOM。
     </p>
   </div>
 </section>
