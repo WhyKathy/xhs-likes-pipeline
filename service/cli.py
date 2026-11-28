@@ -7,6 +7,7 @@
     python -m service revive     # 重新排队失效条目
     python -m service reparse    # 用存档 HTML 重新解析（改了解析规则后回填）
     python -m service probe URL  # 匿名抓一条笔记，诊断卡在哪一步（不写数据）
+    python -m service capture    # 开浏览器扫码登录，自动采集赞过页
 """
 
 from __future__ import annotations
@@ -306,6 +307,19 @@ def cmd_probe(args) -> int:
     return 1
 
 
+def cmd_capture(args) -> int:
+    """开一个真实 Chrome，扫码登录后自动进赞过页往下采集。
+
+    与油猴脚本是同一条取数路径（旁听页面自己的响应），只是不用装扩展。
+    登录态存在 data/browser-profile/，只能由用户自己扫码建立。
+    """
+    from .browser import Capturer
+
+    cfg = Config().ensure()
+    cap = Capturer(cfg, log=_log, max_rounds=args.max_rounds, idle_limit=args.idle)
+    return cap.run()
+
+
 # ---------------------------------------------------------------- 入口
 
 
@@ -354,6 +368,11 @@ def main(argv: list[str] | None = None) -> int:
     pb.add_argument("--timeout", type=float, default=20.0)
     pb.add_argument("--dump", default="", help="把 HTML 存到指定路径，便于比对改版")
     pb.set_defaults(func=cmd_probe)
+
+    cp = sub.add_parser("capture", help="开浏览器扫码登录，自动采集赞过页（需先启动 serve）")
+    cp.add_argument("--max-rounds", type=int, default=400, help="最多下滑多少轮")
+    cp.add_argument("--idle", type=int, default=3, help="连续多少轮没有新条目算到底")
+    cp.set_defaults(func=cmd_capture)
 
     args = p.parse_args(argv)
     if not getattr(args, "cmd", None):
