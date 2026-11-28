@@ -51,6 +51,16 @@ def cmd_serve(args) -> int:
     load_or_create_token(cfg)
     queue = Queue(cfg.queue_db)
 
+    fetcher = None
+    if not args.no_browser:
+        # 默认走浏览器。原因不是偏好而是事实：匿名 GET 带 token 只能拿到一个
+        # 没有 note 数据的壳（实测 806 条里绝大多数），正文是登录后服务端才渲染的。
+        # 默认关掉浏览器等于默认让队列空转并把每条都判成 invalid——这个坑已经
+        # 踩过一次，所以把安全的那条设为默认。
+        from .browser import BrowserFetch
+
+        fetcher = BrowserFetch(cfg.data_dir / "browser-profile", _log, headless=args.headless)
+
     pipe = Pipeline(
         cfg,
         queue,
@@ -58,6 +68,7 @@ def cmd_serve(args) -> int:
         enable_ocr=not args.no_ocr,
         enable_llm=not args.no_llm,
         log=_log,
+        fetcher=fetcher,
     )
 
     print(
@@ -66,6 +77,10 @@ def cmd_serve(args) -> int:
     )
     print(
         f"[init] LLM  {'已配置 ' + pipe.llm_cfg.model if pipe.llm_cfg.configured else '未配置（分类建议留空，标 low）'}",
+        flush=True,
+    )
+    print(
+        f"[init] 抓取 {'浏览器上下文（复用已登录 profile）' if fetcher else '匿名 HTTP（拿不到正文，仅排查用）'}",
         flush=True,
     )
 
@@ -99,6 +114,8 @@ def cmd_serve(args) -> int:
         httpd.shutdown()
         worker.stop()
         worker.join(timeout=5)
+        if fetcher is not None:
+            fetcher.close()
         print(f"[shutdown] 本次处理 {worker.processed} 条；队列残留 {queue.stats()}", flush=True)
     return 0
 
@@ -316,7 +333,13 @@ def cmd_capture(args) -> int:
     from .browser import Capturer
 
     cfg = Config().ensure()
-    cap = Capturer(cfg, log=_log, max_rounds=args.max_rounds, idle_limit=args.idle)
+    cap = Capturer(
+        cfg,
+        log=_log,
+        max_rounds=args.max_rounds,
+        idle_limit=args.idle,
+        keep_open=args.keep_open,
+    )
     return cap.run()
 
 
@@ -342,6 +365,12 @@ def main(argv: list[str] | None = None) -> int:
         help="详情请求退避秒数，例如 --backoff 0 0 0 用于调试",
     )
     s.add_argument("-v", "--verbose", action="store_true", help="打印每个请求")
+    s.add_argument(
+        "--no-browser",
+        action="store_true",
+        help="不用浏览器上下文，改回匿名抓取（实测拿不到正文，只用于排查问题）",
+    )
+    s.add_argument("--headless", action="store_true", help="抓取用的浏览器不显示窗口")
     s.set_defaults(func=cmd_serve)
 
     d = sub.add_parser("doctor", help="环境自检")
@@ -372,6 +401,7 @@ def main(argv: list[str] | None = None) -> int:
     cp = sub.add_parser("capture", help="开浏览器扫码登录，自动采集赞过页（需先启动 serve）")
     cp.add_argument("--max-rounds", type=int, default=400, help="最多下滑多少轮")
     cp.add_argument("--idle", type=int, default=3, help="连续多少轮没有新条目算到底")
+    cp.add_argument("--keep-open", action="store_true", help="结束时保留浏览器窗口，便于人工核对")
     cp.set_defaults(func=cmd_capture)
 
     args = p.parse_args(argv)

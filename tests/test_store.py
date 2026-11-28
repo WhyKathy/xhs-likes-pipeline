@@ -96,10 +96,29 @@ class TestMeta(unittest.TestCase):
     def test_roundtrip(self):
         note_id = "65f0a1c2d3e4f5a6b7c8d9e0"
         m = store.new_meta(note_id, "https://x")
+        m["source_status"] = "ok"
         store.write_meta(self.root, note_id, m)
         got = store.read_meta(self.root, note_id)
         self.assertEqual(got["note_id"], note_id)
         self.assertTrue(store.is_done(self.root, note_id))
+
+    def test_invalid_meta_is_not_done(self):
+        """抓取失败留下的占位 meta 不能算完成。
+
+        这是真实踩过的坑：通道坏掉时 774 条全写成 invalid 占位，修好重跑后
+        `is_done` 因为"meta 存在"直接跳过，0.0 秒集体"完成"，库里一片空。
+        """
+        note_id = "65f0a1c2d3e4f5a6b7c8d9e1"
+        m = store.new_meta(note_id, "https://x")
+        m["source_status"] = "invalid"
+        store.write_meta(self.root, note_id, m)
+        self.assertFalse(store.is_done(self.root, note_id))
+
+    def test_pending_meta_is_not_done(self):
+        note_id = "65f0a1c2d3e4f5a6b7c8d9e2"
+        m = store.new_meta(note_id, "https://x")
+        store.write_meta(self.root, note_id, m)
+        self.assertFalse(store.is_done(self.root, note_id))
 
     def test_human_fields_survive_recollect(self):
         # 重采必须保住人的判断，否则"可以随时重跑"这个前提就不成立

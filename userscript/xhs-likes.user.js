@@ -119,7 +119,9 @@
     // 会把两批完全不同来源的数据混在一起，而且事后无法区分谁是谁。
     if (!/^\/user\/profile\//.test(location.pathname)) return false;
     var tab = pageTab();
-    if (tab === 'likes' || tab === 'fav' || tab === 'collect') return true;
+    // 实测：赞过页是 tab=liked（不是 likes）。写成 likes 不报错，会安静地
+    // 停在「笔记」标签上——采到的就是你自己发的帖子。两个都认，但要排除 note。
+    if (tab === 'liked' || tab === 'likes' || tab === 'fav' || tab === 'collect') return true;
     // 没带 tab 参数时留一条后路：由响应 URL 判定（isLikedApi），
     // 而不是直接放行——放行等于默许抓错列表。
     return tab === '';

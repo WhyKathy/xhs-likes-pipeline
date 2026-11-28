@@ -21,6 +21,10 @@ from typing import Any
 
 SCHEMA_VERSION = 3
 
+# 只有真拿到正文的状态才算处理完毕。partial 是"正文在、附图/OCR/评论缺一部分"，
+# 半成品也是成品，不该被反复重抓。
+DONE_STATUS = ("ok", "partial")
+
 # note_id 在小红书是 24 位十六进制。放宽到 16–32 位，避免个别形态被误拒。
 NOTE_ID_RE = re.compile(r"^[0-9a-f]{16,32}$", re.I)
 
@@ -171,13 +175,21 @@ def read_meta(root: Path, note_id: str) -> dict | None:
 
 
 def is_done(root: Path, note_id: str) -> bool:
-    """幂等判定的唯一依据：目录存在且 meta 可解析。
+    """幂等判定的唯一依据：meta 可解析，且确实拿到了正文。
 
-    不看 source_status —— 抓失败（invalid）也算处理过，重跑要显式触发，
-    否则每次打开赞过页都会对同一批失效笔记重复请求，纯属给风控送特征。
+    `source_status=invalid` 不算完成。之前只看"meta 在不在"，结果踩了一次：
+    抓取通道坏掉时，774 条全被写成 invalid 占位；修好通道后重跑，processed
+    在 0.0 秒内集体"完成"——因为占位 meta 还在，`is_done` 直接跳过。队列显示
+    满了，库里一片空。占位 meta 是"这篇我赞过但现在打不开"的可见性记录，
+    不是完成凭据，两件事必须分开判。
+
+    失效笔记的重复请求由队列控制（invalid → dead，不自动重试，人工 revive），
+    不靠这里挡。
     """
     meta = read_meta(root, note_id)
-    return bool(meta and meta.get("note_id") == note_id)
+    if not meta or meta.get("note_id") != note_id:
+        return False
+    return meta.get("source_status") in DONE_STATUS
 
 
 def new_meta(
