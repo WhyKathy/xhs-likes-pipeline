@@ -1,0 +1,42 @@
+# 私有数据 —— 绝对不提交
+data/
+xiaohongshu_raw/
+*.log
+logs/
+cache/
+
+# 环境与密钥
+.env
+.env.*
+!.env.example
+*.key
+*.pem
+credentials.json
+cookies.txt
+cookie*.json
+
+# 采集产物兜底（防止被放进非 data/ 目录后误提交）
+meta.json
+comments.md
+
+# 系统与编辑器
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+.pytest_cache/
+.ruff_cache/
+
+# Node
+node_modules/
+dist/
+
+# Agent 工作区（本地会话记忆，不入库）
+.workbuddy/

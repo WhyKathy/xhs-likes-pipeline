@@ -1,0 +1,549 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>xhs-likes-pipeline · 把赞过的笔记搬回自己的知识库</title>
+<meta name="description" content="本地流水线：浏览器侧增量采集小红书点赞笔记，OCR + LLM 分类建议，人工闸门后汇总进 Obsidian。源码开源，数据不出本地。">
+<style>
+  :root{
+    --bg:#faf9f6;
+    --card:#ffffff;
+    --ink:#17160f;
+    --ink-2:#4a4840;
+    --muted:#85827a;
+    --line:#e4e1d8;
+    --line-soft:#eeebe3;
+    --accent:#c0392b;
+    --accent-soft:#fbf0ee;
+    --ok:#2f6b4f;
+    --mono:ui-monospace,SFMono-Regular,"SF Mono",Menlo,Consolas,monospace;
+    --sans:-apple-system,BlinkMacSystemFont,"PingFang SC","Hiragino Sans GB","Noto Sans SC","Microsoft YaHei",sans-serif;
+    --max:1060px;
+  }
+  *{box-sizing:border-box;margin:0;padding:0}
+  html{scroll-behavior:smooth}
+  body{
+    background:var(--bg);color:var(--ink);font-family:var(--sans);
+    font-size:16px;line-height:1.75;-webkit-font-smoothing:antialiased;
+  }
+  a{color:inherit;text-decoration:none}
+  .wrap{max-width:var(--max);margin:0 auto;padding:0 28px}
+
+  /* ---------- nav ---------- */
+  nav{
+    position:sticky;top:0;z-index:50;
+    background:rgba(250,249,246,.86);backdrop-filter:blur(12px);
+    border-bottom:1px solid var(--line-soft);
+  }
+  nav .wrap{display:flex;align-items:center;justify-content:space-between;height:60px}
+  .brand{display:flex;align-items:center;gap:10px;font-weight:600;font-size:14.5px;letter-spacing:-.01em}
+  .brand svg{width:20px;height:20px;display:block}
+  .navlinks{display:flex;gap:26px;font-size:13.5px;color:var(--muted)}
+  .navlinks a:hover{color:var(--ink)}
+  .gh{
+    display:inline-flex;align-items:center;gap:7px;font-size:13px;
+    border:1px solid var(--line);border-radius:7px;padding:6px 13px;color:var(--ink-2);
+    background:var(--card);transition:.18s;
+  }
+  .gh:hover{border-color:var(--ink);color:var(--ink)}
+
+  /* ---------- hero ---------- */
+  header{padding:88px 0 76px;border-bottom:1px solid var(--line-soft)}
+  .hero{display:grid;grid-template-columns:1.15fr .85fr;gap:64px;align-items:center}
+  .eyebrow{
+    font-size:11.5px;letter-spacing:.13em;text-transform:uppercase;
+    color:var(--muted);display:flex;align-items:center;gap:9px;margin-bottom:22px;
+  }
+  .eyebrow::before{content:"";width:22px;height:1px;background:var(--accent)}
+  h1{font-size:44px;line-height:1.28;letter-spacing:-.022em;font-weight:600}
+  h1 em{font-style:normal;position:relative;white-space:nowrap}
+  h1 em::after{
+    content:"";position:absolute;left:0;right:0;bottom:4px;height:9px;
+    background:var(--accent-soft);z-index:-1;
+  }
+  .lede{margin-top:24px;font-size:16.5px;color:var(--ink-2);max-width:44ch}
+  .cta{display:flex;gap:12px;margin-top:34px;flex-wrap:wrap}
+  .btn{
+    display:inline-flex;align-items:center;gap:8px;padding:11px 20px;border-radius:8px;
+    font-size:14px;font-weight:500;transition:.18s;border:1px solid transparent;
+  }
+  .btn-primary{background:var(--ink);color:#fff}
+  .btn-primary:hover{background:#33322a}
+  .btn-ghost{border-color:var(--line);background:var(--card);color:var(--ink-2)}
+  .btn-ghost:hover{border-color:var(--ink);color:var(--ink)}
+
+  /* ---------- tree card ---------- */
+  .tree{
+    background:var(--card);border:1px solid var(--line);border-radius:12px;
+    padding:22px 24px;font-family:var(--mono);font-size:12.5px;line-height:2;
+    color:var(--ink-2);box-shadow:0 1px 2px rgba(23,22,15,.04),0 12px 32px -18px rgba(23,22,15,.18);
+  }
+  .tree .cap{
+    font-family:var(--sans);font-size:11px;letter-spacing:.1em;text-transform:uppercase;
+    color:var(--muted);margin-bottom:14px;display:flex;justify-content:space-between;
+  }
+  .tree .dir{color:var(--ink);font-weight:600}
+  .tree .ln{padding-left:.2em;color:#5c594e}
+  .tree .ln2{padding-left:1.5em;color:#b3afa4}
+  .tree .dim{color:#b3afa4}
+  .tree .tag{
+    font-family:var(--sans);font-size:10.5px;color:var(--accent);background:var(--accent-soft);
+    padding:1px 6px;border-radius:4px;margin-left:6px;
+  }
+  .tree .tag.ok{color:var(--ok);background:#edf5f0}
+
+  /* ---------- section ---------- */
+  section{padding:78px 0;border-bottom:1px solid var(--line-soft)}
+  .sec-head{display:flex;align-items:baseline;gap:16px;margin-bottom:44px}
+  .sec-num{font-family:var(--mono);font-size:11.5px;color:var(--accent);padding-top:4px}
+  .sec-head h2{font-size:23px;font-weight:600;letter-spacing:-.012em}
+  .sec-head p{color:var(--muted);font-size:14px;margin-top:4px}
+
+  /* ---------- principles ---------- */
+  .grid3{display:grid;grid-template-columns:repeat(3,1fr);gap:20px}
+  .card{
+    background:var(--card);border:1px solid var(--line);border-radius:11px;padding:26px 24px;
+  }
+  .card .k{
+    font-family:var(--mono);font-size:11px;color:var(--accent);letter-spacing:.08em;margin-bottom:12px;
+  }
+  .card h3{font-size:16px;font-weight:600;margin-bottom:9px}
+  .card p{font-size:13.8px;color:var(--ink-2);line-height:1.75}
+  .card p + p{margin-top:8px;color:var(--muted);font-size:13px}
+
+  /* ---------- flow ---------- */
+  .flow{display:flex;align-items:stretch;gap:0;flex-wrap:wrap}
+  .step{flex:1;min-width:150px;position:relative;padding:0 18px}
+  .step + .step::before{
+    content:"→";position:absolute;left:-4px;top:16px;color:#cfcabc;font-size:14px;
+  }
+  .step .n{
+    font-family:var(--mono);font-size:10.5px;color:#fff;background:var(--ink);
+    width:22px;height:22px;border-radius:50%;display:flex;align-items:center;justify-content:center;
+    margin-bottom:14px;font-weight:600;
+  }
+  .step.gate .n{background:var(--accent)}
+  .step h4{font-size:14.5px;font-weight:600;margin-bottom:7px}
+  .step p{font-size:13px;color:var(--muted);line-height:1.7}
+
+  /* ---------- architecture ---------- */
+  .arch{display:grid;grid-template-columns:1fr 1fr 1fr;gap:16px;align-items:start}
+  .panel{background:var(--card);border:1px solid var(--line);border-radius:11px;overflow:hidden}
+  .panel .ph{
+    padding:12px 18px;border-bottom:1px solid var(--line-soft);
+    font-size:12px;letter-spacing:.06em;text-transform:uppercase;color:var(--muted);
+    display:flex;justify-content:space-between;align-items:center;
+  }
+  .panel .ph b{color:var(--ink);font-weight:600;letter-spacing:0;text-transform:none;font-size:13.5px}
+  .panel ul{list-style:none;padding:14px 18px 18px}
+  .panel li{
+    font-size:13.2px;color:var(--ink-2);padding:7px 0 7px 15px;position:relative;line-height:1.6;
+  }
+  .panel li::before{
+    content:"";position:absolute;left:0;top:15px;width:4px;height:4px;border-radius:50%;background:#cdc8ba;
+  }
+  .panel .no{border-top:1px dashed var(--line);margin-top:2px}
+  .panel .no li{color:var(--muted);font-size:12.5px}
+  .panel .no li::before{background:var(--accent);opacity:.45}
+  .arch-note{
+    margin-top:22px;font-size:13px;color:var(--muted);padding-left:14px;border-left:2px solid var(--line);
+  }
+
+  /* ---------- contract ---------- */
+  .split{display:grid;grid-template-columns:1.05fr .95fr;gap:36px;align-items:start}
+  pre{
+    background:#1c1b16;color:#e8e5da;border-radius:11px;padding:22px 24px;overflow-x:auto;
+    font-family:var(--mono);font-size:12.4px;line-height:1.95;
+  }
+  pre .k{color:#a8c7b6}
+  pre .s{color:#d9a56a}
+  pre .c{color:#6f6b5d}
+  table{width:100%;border-collapse:collapse;font-size:13.2px}
+  th{
+    text-align:left;font-weight:600;font-size:11.5px;letter-spacing:.07em;text-transform:uppercase;
+    color:var(--muted);padding:0 10px 10px 0;border-bottom:1px solid var(--line);
+  }
+  td{padding:10px 10px 10px 0;border-bottom:1px solid var(--line-soft);vertical-align:top;color:var(--ink-2)}
+  td code,li code,p code{
+    font-family:var(--mono);font-size:12.2px;background:#f1eee6;border-radius:4px;
+    padding:1.5px 5px;color:#4a3f2e;
+  }
+  .st{font-family:var(--mono);font-size:12px;white-space:nowrap}
+  .st.ok{color:var(--ok)}
+  .st.warn{color:#a8762a}
+  .st.bad{color:var(--accent)}
+
+  /* ---------- privacy ---------- */
+  .privacy{display:grid;grid-template-columns:1fr 1fr;gap:20px}
+  .pbox{border-radius:11px;padding:24px;border:1px solid var(--line);background:var(--card)}
+  .pbox.no{background:#fdf8f7;border-color:#f0ddd8}
+  .pbox h4{font-size:13px;letter-spacing:.05em;text-transform:uppercase;color:var(--muted);margin-bottom:16px}
+  .pbox.no h4{color:var(--accent)}
+  .pbox ul{list-style:none}
+  .pbox li{font-size:13.5px;padding:6px 0 6px 20px;position:relative;color:var(--ink-2)}
+  .pbox li::before{
+    content:"✓";position:absolute;left:0;color:var(--ok);font-size:12px;font-weight:700;
+  }
+  .pbox.no li::before{content:"✕";color:var(--accent)}
+  .pbox li span{font-family:var(--mono);font-size:12.2px;color:#4a3f2e}
+
+  /* ---------- roadmap ---------- */
+  .road{display:flex;flex-direction:column;border-top:1px solid var(--line)}
+  .row{
+    display:grid;grid-template-columns:64px 1fr 92px;gap:18px;align-items:center;
+    padding:16px 4px;border-bottom:1px solid var(--line-soft);font-size:13.8px;
+  }
+  .row .m{font-family:var(--mono);font-size:12px;color:var(--accent)}
+  .row .d{color:var(--ink-2)}
+  .row .s{font-size:11.5px;color:var(--muted);text-align:right;font-family:var(--mono)}
+  .row.done .s{color:var(--ok)}
+
+  /* ---------- footer ---------- */
+  footer{padding:52px 0 64px}
+  .fnote{
+    font-size:12.8px;color:var(--muted);line-height:1.9;max-width:74ch;
+    border-left:2px solid var(--accent);padding-left:16px;
+  }
+  .fbar{
+    display:flex;justify-content:space-between;align-items:center;margin-top:34px;
+    padding-top:22px;border-top:1px solid var(--line-soft);font-size:12.5px;color:var(--muted);
+    flex-wrap:wrap;gap:12px;
+  }
+  .fbar a:hover{color:var(--ink)}
+
+  @media (max-width:880px){
+    .hero{grid-template-columns:1fr;gap:40px}
+    h1{font-size:34px}
+    .grid3,.arch,.privacy,.split{grid-template-columns:1fr}
+    .navlinks{display:none}
+    header{padding:56px 0 52px}
+    section{padding:56px 0}
+    .step + .step::before{display:none}
+    .step{padding:0;margin-bottom:26px;flex:1 1 100%}
+  }
+</style>
+</head>
+<body>
+
+<nav>
+  <div class="wrap">
+    <a class="brand" href="#top">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
+        <path d="M6 3h9l4 4v14H6z"/><path d="M9 12h6M9 16h4"/>
+      </svg>
+      xhs-likes-pipeline
+    </a>
+    <div class="navlinks">
+      <a href="#principles">原则</a>
+      <a href="#flow">流程</a>
+      <a href="#arch">架构</a>
+      <a href="#contract">数据契约</a>
+      <a href="#privacy">隐私</a>
+      <a href="#roadmap">路线图</a>
+    </div>
+    <a class="gh" href="https://github.com/WhyKathy/xhs-likes-pipeline" target="_blank" rel="noopener">
+      <svg width="15" height="15" viewBox="0 0 16 16" fill="currentColor"><path d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82a7.4 7.4 0 0 1 2-.27c.68 0 1.36.09 2 .27 1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A7.99 7.99 0 0 0 16 8c0-4.42-3.58-8-8-8z"/></svg>
+      GitHub
+    </a>
+  </div>
+</nav>
+
+<header id="top">
+  <div class="wrap hero">
+    <div>
+      <div class="eyebrow">个人自动化工具 · 设计定稿</div>
+      <h1>把赞过的笔记，<br>搬回<em>自己的知识库</em></h1>
+      <p class="lede">
+        小红书「赞过」是一份只增不减的列表：搜不了、导不出、图片里的文字更是搜不到。
+        这条本地流水线把它抓成原始素材，给一条 AI 分类建议，剩下的判断权留给人。
+      </p>
+      <div class="cta">
+        <a class="btn btn-primary" href="https://github.com/WhyKathy/xhs-likes-pipeline" target="_blank" rel="noopener">
+          查看源码
+          <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2"><path d="M6 3l5 5-5 5"/></svg>
+        </a>
+        <a class="btn btn-ghost" href="https://github.com/WhyKathy/xhs-likes-pipeline/blob/main/prd.md" target="_blank" rel="noopener">设计文档 prd.md</a>
+      </div>
+    </div>
+
+    <div class="tree">
+      <div class="cap"><span>data / raw</span><span>私有 · 不进 git</span></div>
+      <div><span class="dir">note_65f0a1c2…/</span></div>
+      <div class="ln">├─ meta.json <span class="tag">分类建议</span></div>
+      <div class="ln">├─ raw_text.md</div>
+      <div class="ln">├─ ocr_text.md <span class="tag ok">可检索</span></div>
+      <div class="ln">├─ comments.md</div>
+      <div class="ln">├─ images/</div>
+      <div class="ln ln2">└─ 01.jpg &nbsp;02.jpg …</div>
+      <div class="dim" style="margin-top:10px">note_65f0b3e8…/</div>
+    </div>
+  </div>
+</header>
+
+<section id="principles">
+  <div class="wrap">
+    <div class="sec-head">
+      <span class="sec-num">01</span>
+      <div>
+        <h2>三条设计原则</h2>
+        <p>所有取舍服从这三条，冲突时一律选安全。</p>
+      </div>
+    </div>
+    <div class="grid3">
+      <div class="card">
+        <div class="k">TRIGGER</div>
+        <h3>人触发</h3>
+        <p>没有定时任务，没有后台轮询。只有你亲手打开「赞过」页时才工作。</p>
+        <p>随手点赞不等于立刻采集，手机端的赞会等下次开页面时一起带过来。</p>
+      </div>
+      <div class="card">
+        <div class="k">PACING</div>
+        <h3>串行，慢慢来</h3>
+        <p>单批次串行处理，条目间隔 ≥ 3 秒，单轮上限 50 条，超限自动暂停。</p>
+        <p>请求间隔比请求总量更容易触发风控。</p>
+      </div>
+      <div class="card">
+        <div class="k">CREDENTIAL</div>
+        <h3>凭证不出浏览器</h3>
+        <p>取数发生在页面内，本地服务只下载静态图片、跑 OCR 和分类。</p>
+        <p>服务端一旦持有登录态，泄露面就从「本机」变成「本机 + 一个长期有效凭证」。</p>
+      </div>
+    </div>
+  </div>
+</section>
+
+<section id="flow">
+  <div class="wrap">
+    <div class="sec-head">
+      <span class="sec-num">02</span>
+      <div>
+        <h2>一条笔记的旅程</h2>
+        <p>第三步是必经闸门，跳过它就永远进不了知识库。</p>
+      </div>
+    </div>
+    <div class="flow">
+      <div class="step">
+        <div class="n">1</div>
+        <h4>扫描增量</h4>
+        <p>读卡片上的 note_id 与完整链接（含 <code>xsec_token</code>），已处理的跳过。</p>
+      </div>
+      <div class="step">
+        <div class="n">2</div>
+        <h4>点开弹层</h4>
+        <p>读完正文、图片直链、首屏评论，整批推给本地服务。</p>
+      </div>
+      <div class="step">
+        <div class="n">3</div>
+        <h4>串行处理</h4>
+        <p>幂等入队 → 下图 → OCR → LLM 出分类建议与置信度，落 meta.json。</p>
+      </div>
+      <div class="step gate">
+        <div class="n">4</div>
+        <h4>人工复核</h4>
+        <p>填分类、填目标目录、决定是否提炼。低置信度优先看。</p>
+      </div>
+      <div class="step">
+        <div class="n">5</div>
+        <h4>汇总入库</h4>
+        <p>不可变卡片 + 每个目录一份可重算索引，写进 Obsidian。</p>
+      </div>
+    </div>
+  </div>
+</section>
+
+<section id="arch">
+  <div class="wrap">
+    <div class="sec-head">
+      <span class="sec-num">03</span>
+      <div>
+        <h2>三层职责</h2>
+        <p>边界写在模块上，不写在文档里。</p>
+      </div>
+    </div>
+    <div class="arch">
+      <div class="panel">
+        <div class="ph"><b>浏览器侧</b><span>有登录态</span></div>
+        <ul>
+          <li>扫描「赞过」卡片</li>
+          <li>增量判定与停止条件</li>
+          <li>读弹层 DOM：正文 / 图片直链 / 首屏评论</li>
+          <li>批次投递 + 指数退避重试</li>
+        </ul>
+        <ul class="no">
+          <li>不做 OCR</li>
+          <li>不做分类</li>
+          <li>不写本地文件</li>
+        </ul>
+      </div>
+      <div class="panel">
+        <div class="ph"><b>本地服务</b><span>无登录态</span></div>
+        <ul>
+          <li>幂等入队（SQLite，重启不丢）</li>
+          <li>单消费者串行编排</li>
+          <li>静态图下载（带 Referer）</li>
+          <li>OCR → LLM 分类建议</li>
+        </ul>
+        <ul class="no">
+          <li>不请求需签名的业务接口</li>
+          <li>不持有 cookie / a1</li>
+          <li>不做并发抓取</li>
+        </ul>
+      </div>
+      <div class="panel">
+        <div class="ph"><b>文件系统</b><span>私有</span></div>
+        <ul>
+          <li><code>data/raw/</code> 素材，永久保留</li>
+          <li><code>data/state/</code> 队列与同步状态</li>
+          <li>Vault 内卡片 + 索引（二期）</li>
+        </ul>
+        <ul class="no">
+          <li>素材永不删除，失效只标状态</li>
+          <li>目录整体 gitignore</li>
+        </ul>
+      </div>
+    </div>
+    <p class="arch-note">
+      为什么取数放在浏览器里：小红书的业务接口要 <code>x-s</code> / <code>x-t</code> / <code>x-s-common</code> 三个签名头，
+      签名由前端 JS 现场计算，输入含请求路径、请求体和 <code>a1</code> cookie。后端裸请求要么复现整套混淆算法（逆向，且一改就失效），
+      要么走不通；脚本里 <code>fetch</code> 同源接口同样不会自动带签名。唯一零逆向的路径是读已经渲染好的 DOM。
+    </p>
+  </div>
+</section>
+
+<section id="contract">
+  <div class="wrap">
+    <div class="sec-head">
+      <span class="sec-num">04</span>
+      <div>
+        <h2>一条素材长什么样</h2>
+        <p>字段扁平、小写下划线，二期可直接映射成 Obsidian frontmatter。</p>
+      </div>
+    </div>
+    <div class="split">
+      <pre><span class="c">// data/raw/note_{id}/meta.json</span>
+{
+  <span class="k">"schema_version"</span>: 3,
+  <span class="k">"note_id"</span>: <span class="s">"65f0a1c2..."</span>,
+  <span class="k">"source_url"</span>: <span class="s">"...?xsec_token=..."</span>,
+  <span class="k">"note_type"</span>: <span class="s">"image"</span>,
+  <span class="k">"source_status"</span>: <span class="s">"ok"</span>,
+  <span class="k">"media"</span>: [{
+    <span class="k">"file"</span>: <span class="s">"images/01.jpg"</span>,
+    <span class="k">"role"</span>: <span class="s">"image"</span>,
+    <span class="k">"ocr_order"</span>: 1
+  }],
+  <span class="k">"system_suggest_category"</span>: <span class="s">"AI Agent 面试"</span>,
+  <span class="k">"system_suggest_confidence"</span>: <span class="s">"medium"</span>,
+  <span class="k">"human_final_category"</span>: <span class="s">""</span>,
+  <span class="k">"review_status"</span>: <span class="s">"pending"</span>,
+  <span class="k">"migrate_targets"</span>: [],
+  <span class="k">"need_further_process"</span>: true
+}</pre>
+      <div>
+        <p style="font-size:13.8px;color:var(--ink-2);margin-bottom:20px">
+          用两个正交字段表达状态，不用单一枚举——否则枚举会随流程膨胀，且无法区分「抓到了」和「人看过」。
+        </p>
+        <table>
+          <thead><tr><th>source_status</th><th>含义</th></tr></thead>
+          <tbody>
+            <tr><td class="st">pending</td><td>已入队未开始</td></tr>
+            <tr><td class="st ok">ok</td><td>正文 + 媒体全部取到</td></tr>
+            <tr><td class="st warn">partial</td><td>正文成功但媒体不全，仍可用</td></tr>
+            <tr><td class="st bad">invalid</td><td>笔记失效 / Token 过期，保留占位</td></tr>
+          </tbody>
+        </table>
+        <table style="margin-top:22px">
+          <thead><tr><th>review_status</th><th>含义</th></tr></thead>
+          <tbody>
+            <tr><td class="st">pending</td><td>人还没看</td></tr>
+            <tr><td class="st ok">confirmed</td><td>已确认分类，才进知识库</td></tr>
+            <tr><td class="st">skipped</td><td>判定无沉淀价值，永久排除</td></tr>
+          </tbody>
+        </table>
+        <p style="font-size:13px;color:var(--muted);margin-top:20px">
+          <code>migrate_targets</code> 是数组：一条素材可以同时沉淀到多个知识库目录，
+          卡片全局唯一存放，多目录靠双链引用。
+        </p>
+      </div>
+    </div>
+  </div>
+</section>
+
+<section id="privacy">
+  <div class="wrap">
+    <div class="sec-head">
+      <span class="sec-num">05</span>
+      <div>
+        <h2>什么能公开，什么绝对不能</h2>
+        <p>.gitignore 是弱约束（<code>git add -f</code> 就能绕过），所以再加一层 pre-commit 拦截。</p>
+      </div>
+    </div>
+    <div class="privacy">
+      <div class="pbox">
+        <h4>可以进仓库</h4>
+        <ul>
+          <li>全部源代码</li>
+          <li>README 与部署文档</li>
+          <li><span>.gitignore</span> 与 pre-commit 钩子</li>
+          <li>风控提醒与风险申明</li>
+        </ul>
+      </div>
+      <div class="pbox no">
+        <h4>绝不提交</h4>
+        <ul>
+          <li><span>data/</span> 全部采集素材</li>
+          <li><span>meta.json</span> 含人工分类与迁移记录</li>
+          <li><span>comments.md</span> 含他人 UGC</li>
+          <li><span>cookie / a1 / web_session</span></li>
+          <li><span>*.log</span> 日志与缓存</li>
+        </ul>
+      </div>
+    </div>
+    <p style="font-size:13px;color:var(--muted);margin-top:22px;max-width:70ch">
+      截图、贴代码、提 issue 时最容易顺手带出 <code>meta.json</code> 和 <code>comments.md</code>，这两类是隐私泄露的高发区。
+    </p>
+  </div>
+</section>
+
+<section id="roadmap">
+  <div class="wrap">
+    <div class="sec-head">
+      <span class="sec-num">06</span>
+      <div>
+        <h2>路线图</h2>
+        <p>当前处于设计定稿阶段，代码按里程碑推进。</p>
+      </div>
+    </div>
+    <div class="road">
+      <div class="row"><span class="m">M0</span><span class="d">spike：确认图片直链是否只需 Referer；弹层 DOM 能否取到正文/图/首屏评论</span><span class="s">待做</span></div>
+      <div class="row"><span class="m">M1</span><span class="d">骨架：目录契约、幂等 ingest、SQLite 持久队列（fixture 驱动，不连真站）</span><span class="s">待做</span></div>
+      <div class="row"><span class="m">M2</span><span class="d">userscript + 弹层采集，含视频分支与评论摘要</span><span class="s">待做</span></div>
+      <div class="row"><span class="m">M3</span><span class="d">PaddleOCR + LLM 分类建议</span><span class="s">待做</span></div>
+      <div class="row"><span class="m">M4</span><span class="d">人工复核辅助与验收（14 条可测标准）</span><span class="s">待做</span></div>
+      <div class="row"><span class="m">M5</span><span class="d">汇总入库：不可变卡片 + 每目录可重算索引</span><span class="s">待做</span></div>
+    </div>
+  </div>
+</section>
+
+<footer>
+  <div class="wrap">
+    <p class="fnote">
+      平台前端与接口会不定期变更，页面选择器属于预期维护项。本项目依靠使用者自己的浏览器会话工作，不逆向私有接口、
+      不绕过验证码，尽可能降低账号风险，但无法完全规避平台风控。使用即表示你理解并自行承担该风险；
+      请勿用于批量采集、商业抓取或任何违反平台条款的用途。
+    </p>
+    <div class="fbar">
+      <span>xhs-likes-pipeline · 数据留在本地</span>
+      <span>
+        <a href="https://github.com/WhyKathy/xhs-likes-pipeline" target="_blank" rel="noopener">GitHub</a>
+        &nbsp;·&nbsp;
+        <a href="https://github.com/WhyKathy/xhs-likes-pipeline/blob/main/prd.md" target="_blank" rel="noopener">设计文档</a>
+        &nbsp;·&nbsp; MIT
+      </span>
+    </div>
+  </div>
+</footer>
+
+</body>
+</html>
