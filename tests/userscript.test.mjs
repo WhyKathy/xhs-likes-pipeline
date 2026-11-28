@@ -508,6 +508,42 @@ test('评论去重（分页重复出现）', async () => {
   assert.equal(sent.comments.length, 1);
 });
 
+/* ============================================================ 页面归属判定 */
+
+console.log('\n内容脚本 · 只收「赞过」这一种页面');
+
+test('主页「笔记」标签不收（那是自己发的帖子）', async () => {
+  const env = boot({ href: 'https://www.xiaohongshu.com/user/profile/abc123?tab=note' });
+  await env.feed('https://edith.xiaohongshu.com/api/sns/web/v1/user/notes', {
+    data: { notes: [{ note_id: NOTE_A, xsec_token: 'OWNTokenxxxxxxxx' }] }
+  });
+  assert.deepEqual(Object.keys(env.store.get('pending', {}) || {}), []);
+});
+
+test('无 tab 参数且响应不像点赞接口 → 不收', async () => {
+  const env = boot({ href: 'https://www.xiaohongshu.com/user/profile/abc123' });
+  await env.feed('https://edith.xiaohongshu.com/api/sns/web/v1/user/notes', {
+    data: { notes: [{ note_id: NOTE_A, xsec_token: 'OWNTokenxxxxxxxx' }] }
+  });
+  assert.deepEqual(Object.keys(env.store.get('pending', {}) || {}), []);
+});
+
+test('无 tab 参数但确实是点赞接口 → 收（老布局兜底）', async () => {
+  const env = boot({ href: 'https://www.xiaohongshu.com/user/profile/abc123' });
+  await env.feed('https://edith.xiaohongshu.com/api/sns/web/v1/note/liked', {
+    data: { notes: [{ note_id: NOTE_A, xsec_token: 'ABTokenxxxxxxxxx' }] }
+  });
+  assert.ok(env.store.get('pending', {})[NOTE_A], '应该进待发队列');
+});
+
+test('tab=likes 正常收（回归）', async () => {
+  const env = boot();
+  await env.feed('https://edith.xiaohongshu.com/api/sns/web/v1/note/liked', {
+    data: { notes: [{ note_id: NOTE_A, xsec_token: 'ABTokenxxxxxxxxx' }] }
+  });
+  assert.ok(env.store.get('pending', {})[NOTE_A]);
+});
+
 /* ============================================================ 结果 */
 
 await runAll();

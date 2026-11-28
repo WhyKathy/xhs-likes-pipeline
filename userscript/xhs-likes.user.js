@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         小红书点赞采集 · 投递端
 // @namespace    https://github.com/WhyKathy/xhs-likes-pipeline
-// @version      0.1.0
-// @description  只在你打开「赞过」页时运行。旁听页面自己发出的请求，挖出 (note_id, xsec_token)，批量投给本地服务。自己不发送任何请求、不滚动、不上传数据。
+// @version      0.2.0
+// @description  只在你打开「赞过」页时运行。旁听页面自己发出的请求，挖出 (note_id, xsec_token)，批量投给本地服务。自己不发送任何请求、不主动滚动（自动下滑需手动开启）、不上传数据。
 // @author       WhyKathy
 // @match        https://www.xiaohongshu.com/*
 // @grant        GM_getValue
@@ -13,6 +13,8 @@
 // @connect      localhost
 // @run-at       document-start
 // @noframes
+// @downloadURL  https://raw.githubusercontent.com/WhyKathy/xhs-likes-pipeline/main/userscript/xhs-likes.user.js
+// @updateURL    https://raw.githubusercontent.com/WhyKathy/xhs-likes-pipeline/main/userscript/xhs-likes.user.js
 // ==/UserScript==
 
 /* ============================================================================
@@ -94,18 +96,39 @@
     sent: 0,              // 本次会话成功投递
     lastError: '',
     flushing: false,
-    retry: 0
+    retry: 0,
+    // 自动下滑。默认关：脚本替人滚屏幕和不滚屏幕，风控画像完全不同，
+    // 必须由用户对某一次具体采集明确开启，不能默认替所有人做这个决定。
+    scrolling: false,
+    scrolls: 0,
+    scrollTimer: 0,
+    idleRounds: 0
   };
 
   /* ---------------------------------------------------------------- 工具 */
 
+  function pageTab() {
+    try { return new URLSearchParams(location.search).get('tab') || ''; } catch (e) { return ''; }
+  }
+
   function isLikesPage() {
     // 赞过 / 收藏页。首页、搜索页、发现页一律不认——那里的响应是推荐流，
     // 收进来就变成"刷到过就算收藏"，这是最坏的一种数据污染。
+    //
+    // 「笔记」页（tab=note）同样必须排除：那是你自己发的帖子，收进"赞过"
+    // 会把两批完全不同来源的数据混在一起，而且事后无法区分谁是谁。
     if (!/^\/user\/profile\//.test(location.pathname)) return false;
-    var tab = '';
-    try { tab = new URLSearchParams(location.search).get('tab') || ''; } catch (e) {}
-    return tab === '' || tab === 'likes' || tab === 'fav' || tab === 'collect' || tab === 'note';
+    var tab = pageTab();
+    if (tab === 'likes' || tab === 'fav' || tab === 'collect') return true;
+    // 没带 tab 参数时留一条后路：由响应 URL 判定（isLikedApi），
+    // 而不是直接放行——放行等于默许抓错列表。
+    return tab === '';
+  }
+
+  /* 赞过/收藏接口的路径特征。只在页面没带 tab 参数时用作兜底判据。
+     不拿它当主判据：接口路径改得比页面 URL 勤。 */
+  function isLikedApi(u) {
+    return /\/(liked|fav|collect|likes)\b/i.test(String(u || ''));
   }
 
   function hasToken(u) { return /xsec_token=/i.test(String(u || '')); }
@@ -552,6 +575,9 @@
     if (d.type === 'pairs') {
       if (!isLikesPage()) return;
       if (!state.running) return;
+      // 页面 URL 没带 tab 时（老版本布局），只有"响应确实来自赞过/收藏接口"才收。
+      // 少了这一条，误入自己主页「笔记」页时会把个人帖子当成点赞收进去。
+      if (!pageTab() && !isLikedApi(d.url)) return;
       (d.pairs || []).forEach(function (p) { consider(p[0], p[1], 'xhr', p[2]); });
       return;
     }
@@ -700,7 +726,7 @@
     var head, sub;
     if (!state.running) {
       head = '未在赞过页';
-      sub = '打开「赞过」页后自动开始';
+      sub = '打开主页「赞过」标签后自动开始';
     } else if (state.halted) {
       head = '这块之前采过';
       sub = '继续下滑遇到新的会自动收 · 待发 ' + nPending;
@@ -714,6 +740,7 @@
       extra = '<div style="margin-top:4px;color:#c9c2b6">' +
         (state.lastError ? '⚠ ' + state.lastError + '<br>' : '') +
         '已处理 ' + Object.keys(processed).length + ' 条<br>' +
+        '自动下滑 ' + (state.scrolling ? '进行中 · 第 ' + state.scrolls + ' 屏' : '未开启') + '<br>' +
         '服务 ' + (conn ? '127.0.0.1:' + conn.port : '未连接') +
         '</div>';
     }
@@ -743,6 +770,7 @@
 
   function stop() {
     state.running = false;
+    stopScroll('');
     render();
   }
 
@@ -751,6 +779,79 @@
     if (location.href === onRouteChange._last) return;
     onRouteChange._last = location.href;
     if (isLikesPage()) start(); else stop();
+  }
+
+  /* ---------------------------------------------------------------- 自动下滑 */
+
+  /* 替人滚屏幕是有代价的：正常用户的滚动有停顿、有回看、有鼠标移动，
+     匀速定时滚动是最容易被画像的行为。所以这里刻意"不像机器"：
+       1. 间隔随机 1.5–3.0s，不是固定 tick
+       2. 每屏滚动距离随机，不做整屏跳
+       3. 切到后台就降到 3s 一轮（浏览器本来也会节流）
+       4. 连续 3 轮高度不增长且已贴底 → 认定到底，自己停，不会无限滚
+       5. 你往上滚 = 你想接手 → 立刻停，不跟你抢
+     风险仍然存在：这是本项目里最接近"自动浏览"的动作，所以默认关闭，
+     由用户对具体一次采集明确开启（菜单命令），不是自动发生的。 */
+
+  var SCROLL_IDLE_LIMIT = 3;
+  var SCROLL_MAX_ROUNDS = 600;   // 兜底上限，约等于 2000+ 条，防死循环
+
+  function scrollTick() {
+    if (!state.scrolling) return;
+    if (!isLikesPage()) { stopScroll('已离开赞过页'); return; }
+    var doc = document.documentElement;
+    if (document.hidden) { state.scrollTimer = setTimeout(scrollTick, 3000); return; }
+
+    var before = doc.scrollHeight;
+    var step = Math.round((window.innerHeight || 800) * (0.6 + Math.random() * 0.5));
+    window.scrollBy(0, step);
+    state.scrolls++;
+    render();
+
+    state.scrollTimer = setTimeout(function () {
+      if (!state.scrolling) return;
+      // 高度增长说明下面还有内容；不增长且贴底才算到底
+      if (doc.scrollHeight > before) state.idleRounds = 0;
+      else if (window.scrollY + window.innerHeight >= doc.scrollHeight - 8) state.idleRounds++;
+      if (state.idleRounds >= SCROLL_IDLE_LIMIT) { stopScroll('已到底'); return; }
+      if (state.scrolls >= SCROLL_MAX_ROUNDS) { stopScroll('已达滑动上限'); return; }
+      scrollTick();
+    }, 1500 + Math.random() * 1500);
+  }
+
+  function startScroll() {
+    if (state.scrolling) return;
+    if (!isLikesPage()) {
+      state.lastError = '请先切到主页的「赞过」标签';
+      render();
+      return;
+    }
+    if (!state.running) start();
+    state.scrolling = true;
+    state.scrolls = 0;
+    state.idleRounds = 0;
+    state.lastError = '';
+    window.addEventListener('wheel', onUserScroll, { passive: true });
+    window.addEventListener('touchmove', onUserScroll, { passive: true });
+    render();
+    scrollTick();
+  }
+
+  function onUserScroll(ev) {
+    if (!state.scrolling) return;
+    // 往下滚是在帮忙，不打断；往上滚才是"我要接手"
+    if (ev.type === 'wheel' && (ev.deltaY || 0) >= 0) return;
+    stopScroll('你往上滚了，已停');
+  }
+
+  function stopScroll(why) {
+    var was = state.scrolling;
+    state.scrolling = false;
+    if (state.scrollTimer) { clearTimeout(state.scrollTimer); state.scrollTimer = 0; }
+    window.removeEventListener('wheel', onUserScroll);
+    window.removeEventListener('touchmove', onUserScroll);
+    if (why && was) state.lastError = '已停：' + why;
+    if (was) render();
   }
 
   /* ---------------------------------------------------------------- 启动 */
@@ -782,6 +883,8 @@
     boot();
   }
 
+  GM_registerMenuCommand('▶ 自动下滑采集（从当前位置往下）', function () { startScroll(); });
+  GM_registerMenuCommand('■ 停止自动下滑', function () { stopScroll('手动停止'); });
   GM_registerMenuCommand('立即投递待发队列', function () { flush(); });
   GM_registerMenuCommand('重新连接本地服务', function () {
     conn = null;
