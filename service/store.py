@@ -175,7 +175,7 @@ def read_meta(root: Path, note_id: str) -> dict | None:
 
 
 def is_done(root: Path, note_id: str) -> bool:
-    """幂等判定的唯一依据：meta 可解析，且确实拿到了正文。
+    """幂等判定的唯一依据：meta 可解析，且这条数据本身是可用的。
 
     `source_status=invalid` 不算完成。之前只看"meta 在不在"，结果踩了一次：
     抓取通道坏掉时，774 条全被写成 invalid 占位；修好通道后重跑，processed
@@ -183,13 +183,24 @@ def is_done(root: Path, note_id: str) -> bool:
     满了，库里一片空。占位 meta 是"这篇我赞过但现在打不开"的可见性记录，
     不是完成凭据，两件事必须分开判。
 
+    同样地，"图一张都没下到"的 partial 也不算完成。图片不是附件——图里常有
+    字，丢了图等于丢了正文的一部分。实测有一批 18 条在某时间窗口里图片全挂，
+    被标成 partial 之后就地固化，没有任何人会回来补。
+
     失效笔记的重复请求由队列控制（invalid → dead，不自动重试，人工 revive），
     不靠这里挡。
     """
     meta = read_meta(root, note_id)
     if not meta or meta.get("note_id") != note_id:
         return False
-    return meta.get("source_status") in DONE_STATUS
+    status = meta.get("source_status")
+    if status not in DONE_STATUS:
+        return False
+
+    # 正文说有图、实际一张没落盘：这是缺数据，不是"完成得差一点"
+    if status == "partial" and int(meta.get("image_count") or 0) > 0 and not meta.get("media"):
+        return False
+    return True
 
 
 def new_meta(

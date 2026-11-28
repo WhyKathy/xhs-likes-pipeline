@@ -10,6 +10,7 @@ import json
 import os
 import secrets
 import socket
+import tempfile
 from pathlib import Path
 
 APP_ID = "xhs-likes-pipeline"
@@ -30,6 +31,14 @@ class Config:
     def ensure(self) -> "Config":
         self.raw_dir.mkdir(parents=True, exist_ok=True)
         self.state_dir.mkdir(parents=True, exist_ok=True)
+
+        # 本机 /tmp、/var/tmp 有时不可用（沙箱、安全策略、磁盘清理）。tempfile
+        # 探测不到可用目录时会退到**当前工作目录**建 8 字符随机名文件，
+        # 于是项目根会莫名多出一堆垃圾——实测一次性出现过 83 个。
+        # 把临时目录钉在 data/tmp，不给它回退到 cwd 的机会。
+        tmp = self.data_dir / "tmp"
+        tmp.mkdir(parents=True, exist_ok=True)
+        tempfile.tempdir = str(tmp)
         return self
 
 

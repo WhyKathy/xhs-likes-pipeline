@@ -68,7 +68,7 @@ class Pipeline:
 
     def capability_tag(self) -> str:
         """写进 pipeline_version。目的是日后能回答"这批 meta 是在什么条件下生成的"。"""
-        o = "paddle" if self.ocr_ok else "none"
+        o = ocr.backend() if self.ocr_ok else "none"
         l = self.llm_cfg.model if self.llm_cfg.configured else "none"
         # 抓取方式要记：匿名与浏览器取到的正文完整性不同，日后比对数据时
         # 不看这一位就分不清"这批为什么没有正文"。
@@ -180,6 +180,12 @@ class Pipeline:
                 if p["note_type"] != "video":
                     ok_imgs.append(path)
             if bad_list:
+                # 原因必须落日志：只说"N/N 张失败"时，分不清是 CDN 403、超时，
+                # 还是本地写盘失败，排查只能靠猜。
+                for idx, src, why in bad_list[:3]:
+                    self._log(f"  {note_id} 图{idx} 失败：{why}（{src[:60]}）")
+                if len(bad_list) > 3:
+                    self._log(f"  {note_id} 另有 {len(bad_list) - 3} 张失败，原因同类")
                 partial_reasons.append(f"{len(bad_list)}/{len(p['images'])} 张图片下载失败")
 
         # ---- OCR
@@ -192,7 +198,12 @@ class Pipeline:
                 if note:
                     partial_reasons.append(note)
                 if ocr_written == 0 and not note:
-                    partial_reasons.append("OCR 未识别出文字")
+                    # 纯照片笔记本来就没有字，这不叫缺陷。以前这里记 partial，
+                    # 结果大量正常笔记被标成 partial，真正该看的缺口反而被淹没。
+                    # 留一行日志就够——要查有没有漏字，看 ocr_text.md 在不在。
+                    self._log(
+                        f"  {note_id} OCR 未识别出文字（{len(ok_imgs)} 张图，可能是纯照片）"
+                    )
             else:
                 # OCR 整体不可用是环境问题，不是这篇的问题。记在 pipeline_version 里，
                 # 不把每一条都打成 partial —— 否则 partial 就失去筛选意义了。
@@ -231,7 +242,7 @@ class Pipeline:
                 "collect_count": p["collect_count"],
                 "comment_count": p["comment_count"],
                 "comment_captured_count": comment_count,
-                "image_count": len(media),
+                "image_count": len(p["images"]),
                 "content_hash": store.content_hash(p["title"], p["desc"]),
                 "source_status": "partial" if partial_reasons else "ok",
                 "media": media,

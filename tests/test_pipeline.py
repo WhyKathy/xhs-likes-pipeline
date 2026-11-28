@@ -122,7 +122,9 @@ class TestOcrAvailable(PipeCase):
         self.assertIn("[1] 01.jpg", text)
         self.assertIn("第三张的文字", text)
         m = store.read_meta(self.cfg.raw_dir, IMG_ID)
-        self.assertIn("ocr=paddle", m["pipeline_version"])
+        # 不写死后端：ocr 有 vision / paddle 两条路，取决于本机装了什么。
+        # 要断言的是"用了 OCR 这件事被记下来了"，不是"用的是哪一个"。
+        self.assertRegex(m["pipeline_version"], r"ocr=(vision|paddle)")
 
     def test_partial_ocr_failure_marks_partial(self):
         self.pipe.ocr_ok = True

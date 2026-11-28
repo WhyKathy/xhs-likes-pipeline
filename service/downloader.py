@@ -7,6 +7,7 @@
 
 from __future__ import annotations
 
+import time
 import urllib.error
 import urllib.request
 from pathlib import Path
@@ -73,8 +74,17 @@ def download(url: str, dest_dir: Path, index: int, timeout: float = 30.0) -> tup
     return dest, len(data)
 
 
-def download_all(urls: list[str], dest_dir: Path) -> tuple[list[tuple[int, Path, str]], list[tuple[int, str, str]]]:
+def download_all(
+    urls: list[str],
+    dest_dir: Path,
+    retries: int = 2,
+) -> tuple[list[tuple[int, Path, str]], list[tuple[int, str, str]]]:
     """按顺序下载全部。单张失败不影响其它（PRD：partial 是正常状态）。
+
+    重试不是可选优化：图片是正文的一部分（图里常有字），一次网络抖动就把
+    这张图永久丢掉、只留一个 partial 记录，之后没人会回来补。实测一批 18 条
+    在某个时间窗口里图片全部下载失败，而同一 URL 隔两分钟再试就成功——
+    这种失败跟内容无关，重试一次就能救回来。
 
     返回 (成功列表[(序号, 路径, 源URL)], 失败列表[(序号, 源URL, 原因)])。
     """
@@ -83,9 +93,16 @@ def download_all(urls: list[str], dest_dir: Path) -> tuple[list[tuple[int, Path,
     ok: list[tuple[int, Path, str]] = []
     bad: list[tuple[int, str, str]] = []
     for i, u in enumerate(urls, 1):
-        try:
-            p, _ = download(u, dest_dir, i)
-            ok.append((i, p, u))
-        except DownloadError as e:
-            bad.append((i, u, str(e)))
+        last: str = ""
+        for attempt in range(retries + 1):
+            try:
+                p, _ = download(u, dest_dir, i)
+                ok.append((i, p, u))
+                break
+            except DownloadError as e:
+                last = str(e)
+                if attempt < retries:
+                    time.sleep(0.6 * (attempt + 1))
+        else:
+            bad.append((i, u, last))
     return ok, bad
