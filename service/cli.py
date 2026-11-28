@@ -6,6 +6,7 @@
     python -m service dead       # 列出失效条目
     python -m service revive     # 重新排队失效条目
     python -m service reparse    # 用存档 HTML 重新解析（改了解析规则后回填）
+    python -m service probe URL  # 匿名抓一条笔记，诊断卡在哪一步（不写数据）
 """
 
 from __future__ import annotations
@@ -230,6 +231,81 @@ def cmd_reparse(args) -> int:
     return 0
 
 
+def cmd_probe(args) -> int:
+    """匿名抓一次详情页，报告它到底卡在哪一步。
+
+    这一步不写任何数据、不碰队列，纯诊断。存在的理由：整个方案有一个前提没验证过——
+    带 xsec_token 的详情页，一个没有任何 cookie 的客户端能不能打开。
+    用浏览器无痕窗口人工观察是主观的，还容易被"页面上有登录按钮"误导；
+    这里直接把响应拆开看结构。
+    """
+    text = args.url or args.note_id or ""
+    if not text.strip():
+        print("用法：python -m service probe '<笔记链接或分享文案>'")
+        return 2
+
+    try:
+        note_id, token, source = detail.split_url(text)
+    except ValueError as e:
+        print(f"链接解析失败：{e}")
+        return 2
+
+    print(f"note_id    {note_id}")
+    print(f"token      {token[:12] + '…' if len(token) > 12 else (token or '（缺失）')}")
+    if not token:
+        print(
+            "\n缺 xsec_token。这是「赞过列表卡片 href」的常见形态（详见 prd §5.3 F2），\n"
+            "后端不能自己补，必须由脚本从接口响应里旁听出来。"
+        )
+        return 1
+
+    url = detail.build_url(note_id, token, source)
+    print(f"请求       {url}\n")
+
+    try:
+        html = detail.fetch_html(url, timeout=args.timeout)
+    except detail.DetailError as e:
+        print(f"HTTP 失败  {e}（retryable={e.retryable}）")
+        return 1
+
+    if args.dump:
+        Path(args.dump).write_text(html, encoding="utf-8")
+        print(f"HTML 已存到 {args.dump}（{len(html)} 字符）\n")
+
+    r = detail.diagnose(html, note_id)
+    mark = {"ok": "✓", "unavailable": "✗", "login_required": "✗", "no_state": "✗", "parse_failed": "✗"}
+
+    print(f"{mark.get(r['verdict'], '?')} 结论：{r['verdict']}　{r['detail']}")
+
+    p = r["parsed"]
+    if p:
+        print()
+        print(f"  标题    {p['title'] or '（空）'}")
+        print(f"  作者    {p['author_nickname'] or '（空）'}　类型 {p['note_type']}")
+        print(f"  正文    {len(p['desc'])} 字")
+        print(f"  图片    {len(p['images'])} 张")
+        print(f"  互动    赞 {p['like_count']} / 藏 {p['collect_count']} / 评 {p['comment_count']}")
+        print()
+        print("  → 匿名可取。后端这套取数路径成立，M0' 可以过。")
+        return 0
+
+    print()
+    how = {
+        "unavailable": "→ 笔记本身不可浏览（删除/私密/token 过期）。这不是架构问题，"
+        "换一条新鲜的、你能在浏览器里正常打开且未登录也能看到的链接重试。",
+        "login_required": "→ 匿名打不开，需要登录态。后端就不能裸 GET 了，"
+        "要么正文改由浏览器侧取（凭证不出浏览器），要么接受本机服务持有 cookie。"
+        "这是架构决择，先别改代码。",
+        "no_state": "→ 没拿到内嵌状态。可能是被风控拦、被重定向到验证页，或前端改版。"
+        "加 --dump 存下 HTML 看一眼再判断。",
+        "parse_failed": "→ 拿到 state 但解析不出 note 节点。多半是字段改名/结构变了，"
+        "加 --dump 存 HTML，改 detail.parse_detail 即可，不用重新抓站。",
+        "empty": "→ 响应为空，通常是网络或拦截。",
+    }
+    print("  " + how.get(r["verdict"], ""))
+    return 1
+
+
 # ---------------------------------------------------------------- 入口
 
 
@@ -271,6 +347,13 @@ def main(argv: list[str] | None = None) -> int:
 
     rp = sub.add_parser("reparse", help="用存档 HTML 重新解析")
     rp.set_defaults(func=cmd_reparse)
+
+    pb = sub.add_parser("probe", help="匿名抓一条笔记，诊断它卡在哪一步（不写数据）")
+    pb.add_argument("url", nargs="?", help="笔记链接或 APP 分享文案（整段粘贴即可）")
+    pb.add_argument("--note-id", dest="note_id", default="", help="直接给 note_id（仍需 --url 带 token）")
+    pb.add_argument("--timeout", type=float, default=20.0)
+    pb.add_argument("--dump", default="", help="把 HTML 存到指定路径，便于比对改版")
+    pb.set_defaults(func=cmd_probe)
 
     args = p.parse_args(argv)
     if not getattr(args, "cmd", None):

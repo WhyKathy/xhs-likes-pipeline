@@ -40,12 +40,31 @@ python3 -m service stats     # 队列统计
 python3 -m service dead      # 列出失效条目（笔记被删/私密）
 python3 -m service revive    # 重新排队失效条目
 python3 -m service reparse   # 改了解析规则后，用存档 HTML 就地回填，不重新请求站点
+python3 -m service probe URL # 匿名抓一条笔记，诊断卡在哪一步（不写数据，见下）
 ```
+
+### 先探一条，再装脚本
+
+整个方案有一个前提是**别人实测、我没验证过**的：带 `xsec_token` 的详情页，一个没有任何 cookie 的客户端能不能打开。它决定正文该由后端取还是浏览器取，装之前值得先花一分钟确认：
+
+```bash
+python3 -m service probe 'https://www.xiaohongshu.com/explore/xxxxxxxx?xsec_token=xxxx&xsec_source=pc_user'
+```
+
+| 结论 | 含义 | 下一步 |
+| --- | --- | --- |
+| `ok` | 匿名取到正文/图片/互动数 | 架构成立，继续 |
+| `unavailable` | 笔记删除/私密/token 过期 | 换一条新鲜的链接重试，不是架构问题 |
+| `login_required` | 匿名打不开 | 正文得改由浏览器侧取，或接受本机服务持有 cookie |
+| `no_state` | 没拿到内嵌状态（被拦/改版） | 加 `--dump page.html` 看响应体 |
+| `parse_failed` | 有状态但字段对不上 | 加 `--dump`，改 `detail.parse_detail` 即可，不用重新抓站 |
+
+链接从浏览器地址栏复制即可（必须是打开某篇笔记后的地址，带 `xsec_token`）。APP 的分享短链 `xhslink.com` 不含 note_id，要先打开再从地址栏复制。
 
 跑测试：
 
 ```bash
-python3 -m unittest discover -s tests -t .   # 90 个，全离线，不需要登录
+python3 -m unittest discover -s tests -t .   # 106 个，全离线，不需要登录
 node tests/userscript.test.mjs               # 24 个，用 vm 模拟页面环境
 ```
 
@@ -225,14 +244,14 @@ git config core.hooksPath .githooks
 | 阶段 | 内容 | 状态 |
 | --- | --- | --- |
 | M0 | spike：图片直链是否只需 `Referer`；详情页是否匿名可取 | 已由两个开源实现交叉确认 |
-| M0' | 在真实账号上验证一次：旁听能挖到 token 对 | **待你验证**（唯一需要真环境的一步） |
+| M0' | 在真实账号上验证一次：旁听能挖到 token 对 | **待你验证**（唯一需要真环境的一步；`probe` 可先用单条链接验掉一半） |
 | M1 | 骨架：目录契约、幂等 ingest、SQLite 持久队列、worker | 完成 |
 | M2 | userscript：旁听注入 + 通用挖掘 + 垃圾过滤 + 积压重发 | 完成 |
 | M3 | 详情解析 + 媒体下载 + OCR + LLM 分类建议 | 完成（OCR/LLM 需自备环境） |
 | M4 | 人工复核辅助 + 验收 | 部分：字段与状态机已就绪，`/v1/dead`、`revive`、`reparse` 可用；无管理界面（一期不做） |
 | M5 | 汇总入库：不可变卡片 + 每目录索引（G-C） | 未开始（二期） |
 
-M0' 为什么还留着：F1（详情页 HTML 含 `__INITIAL_STATE__`，带 token 匿名可取）和 F2（卡片 href 无 token、token 只在接口响应里）都是**别人的实测结论**，我用 fixture 把解析逻辑写完了，但没在你账号上跑过一次真实采集。这一步只能你来做。
+M0' 为什么还留着：F1（详情页 HTML 含 `__INITIAL_STATE__`，带 token 匿名可取）和 F2（卡片 href 无 token、token 只在接口响应里）都是**别人的实测结论**，我用 fixture 把解析逻辑写完了，但没在你账号上跑过一次真实采集。它拆成两个可独立验的问题：**单条链接能不能匿名取**（`service probe` 就能答，不需要装任何东西），以及**旁听能不能挖到 token 对**（必须装脚本、打开赞过页）。
 
 ## License
 

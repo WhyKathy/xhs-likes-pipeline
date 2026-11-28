@@ -32,6 +32,15 @@ _DEAD_MARKERS = (
     "页面不见了",
     "你访问的页面不见了",
 )
+# 登录墙特征。只在"拿不到正文"时才用来区分原因，不是独立的判定依据：
+# 正常页面顶栏里也可能出现"登录"字样，拿它当成功/失败判据一定会误判。
+_LOGIN_MARKERS = (
+    "扫码登录",
+    "手机号登录",
+    "登录后查看",
+    "请先登录",
+    "登录发现更多精彩",
+)
 
 
 class DetailError(Exception):
@@ -333,3 +342,76 @@ def is_dead_page(html: str) -> bool:
     if "__INITIAL_STATE__" not in html:
         return True
     return any(m in html for m in _DEAD_MARKERS)
+
+
+# ---------------------------------------------------------------- 链接解析
+
+
+def split_url(text: str) -> tuple[str, str, str]:
+    """从链接（或带链接的分享文案）里拆出 (note_id, xsec_token, xsec_source)。
+
+    APP 的"复制链接"给的是整段分享文案，链接夹在中间，所以不能假定输入就是一个 URL。
+    token 缺失不报错——由调用方决定这算不算致命（探针要能诊断"缺 token"本身）。
+    """
+    from urllib.parse import parse_qs, urlsplit
+
+    raw = (text or "").strip()
+    m = re.search(r"https?://[^\s\"'<>）)]+", raw)
+    url = m.group(0) if m else raw
+
+    hit = re.search(r"/(?:explore|discovery/item)/([0-9a-fA-F]{16,32})", url)
+    if not hit:
+        hit = re.search(r"\b([0-9a-fA-F]{24})\b", url)
+    if not hit:
+        if "xhslink.com" in url:
+            raise ValueError(
+                "这是 xhslink 短链，短链本身不含 note_id（要跳一次才知道）。"
+                "请先打开它，再从地址栏复制带 /explore/ 或 /discovery/item/ 的完整链接。"
+            )
+        raise ValueError("找不到 note_id：链接里应有 /explore/{16–32 位十六进制}")
+    note_id = hit.group(1).lower()
+
+    q = parse_qs(urlsplit(url).query)
+    token = (q.get("xsec_token") or [""])[0]
+    source = (q.get("xsec_source") or ["pc_user"])[0] or "pc_user"
+    return note_id, token, source
+
+
+# ---------------------------------------------------------------- 诊断
+
+
+def diagnose(html: str, note_id: str) -> dict:
+    """对一份详情页 HTML 给出结论。纯函数，不联网，可离线测。
+
+    存在的理由：探针要回答的是"匿名请求到底卡在哪一步"，而不是只回一句"失败"。
+    五种结论的处置完全不同——不可浏览该放弃，需登录该改架构，解析失败该改代码。
+    """
+    if not html:
+        return {"verdict": "empty", "detail": "响应体为空", "parsed": None, "login_marker": ""}
+
+    login_marker = next((m for m in _LOGIN_MARKERS if m in html), "")
+    parsed, err = None, ""
+    try:
+        parsed = parse_detail(html, note_id)
+    except DetailError as e:
+        err = str(e)
+
+    if parsed is not None:
+        return {
+            "verdict": "ok",
+            "detail": "解析成功，正文/图片/互动数齐全",
+            "parsed": parsed,
+            "login_marker": login_marker,
+        }
+
+    dead = next((m for m in _DEAD_MARKERS if m in html), "")
+    if dead:
+        verdict, detail = "unavailable", f"页面含失效文案「{dead}」"
+    elif login_marker:
+        verdict, detail = "login_required", f"页面含登录墙特征「{login_marker}」"
+    elif "__INITIAL_STATE__" not in html:
+        verdict, detail = "no_state", "页面里没有 __INITIAL_STATE__（被拦或前端改版）"
+    else:
+        verdict, detail = "parse_failed", err or "有 state 但取不到 note 节点"
+
+    return {"verdict": verdict, "detail": detail, "parsed": None, "login_marker": login_marker}

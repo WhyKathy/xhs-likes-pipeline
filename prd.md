@@ -510,13 +510,16 @@ D4/D5 的结论已反映在 `service/ocr.py` 与 `service/classifier.py` 的实�
 | --- | --- | --- | --- |
 | M0 | spike：图片直链鉴权、详情页可取性 | 结论已写入 §5.3 F1/F2 | 完成（由两个开源实现交叉确认） |
 | M0' | spike：本机复现"赞过列表响应含 xsec_token" | 命中率抽样记录 | **待真账号验证** |
+| M0'' | 单条链接匿名可取性（`python3 -m service probe URL`，不装脚本即可跑） | 结论为 `ok` 才能确认 F1 成立 | **待真账号验证** |
 | M1 | 骨架：目录契约、幂等 ingest、SQLite 队列、detail 解析器 | AC-3 / AC-5 / AC-15 / AC-17 | 完成（`service/{store,queue,detail,httpapi}.py` + 测试） |
 | M2 | userscript：MAIN world 注入、token 挖掘、垃圾过滤、积压重发 | AC-1 / AC-2 / AC-10 / AC-11 / AC-16 | 完成（`userscript/xhs-likes.user.js` + 24 个 vm 测试） |
 | M3 | OCR + 分类建议 | AC-7 / AC-8 | 完成（缺环境时降级，不阻塞） |
 | M4 | 人工复核辅助 | 全量 AC | 部分：状态机、`/v1/dead`、`revive`、`reparse` 可用；无管理界面（一期范围外） |
 | M5（二期） | 汇总入库 | §10 规则在 dry-run 与实跑下一致 | 未开始 |
 
-M1–M3 的完成判据是**离线可复现**：`python3 -m unittest discover -s tests -t .` 90 项 + `node tests/userscript.test.mjs` 24 项全绿，全程不登录、不请求真实站点。AC-1 / AC-2 / AC-7 这三条依赖真实数据，只能在 M0' 之后做。
+M1–M3 的完成判据是**离线可复现**：`python3 -m unittest discover -s tests -t .` 106 项 + `node tests/userscript.test.mjs` 24 项全绿，全程不登录、不请求真实站点。AC-1 / AC-2 / AC-7 这三条依赖真实数据，只能在 M0' 之后做。
+
+M0'' 单列的理由：F1 与 F2 是两个独立问题，此前被混成一个"待真环境验证"。F1（匿名可用性）只需要一条链接，`probe` 子命令即可给出 `ok / unavailable / login_required / no_state / parse_failed` 五选一的可复现结论；F2（旁听能挖到 token）才需要装脚本跑真实页面。把二者分开，是因为结论不同导致的返工量差一个数量级：F1 不成立要改数据流，F2 不成立只需调挖掘特征。
 
 ## 13. 参考实现（V1.4 新增）
 
