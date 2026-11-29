@@ -1,0 +1,29 @@
+# 提交前闸门：路径 + 凭证。两层都要，缺一层就有绕过的口子。
+#
+#   pip install pre-commit
+#   pre-commit install          # 每个 clone 做一次（钩子不随仓库分发）
+#   pre-commit run --all-files  # 手动全量体检
+#
+# 只在本地跳过（确认内容真的可以公开时）：
+#   git commit --no-verify
+#
+# 为什么不用远程仓库的现成 hook：这两条的判据是本项目自己的目录约定
+# （data/、internal/、meta.json 这些名字），拿通用 hook 拼不出来，也没必要
+# 为了两个 grep 引一个需要联网 clone 的依赖。
+
+default_install_hook_types: [pre-commit]
+
+repos:
+  - repo: local
+    hooks:
+      - id: private-paths
+        name: 私有数据与内部文档不得提交
+        entry: tools/check_paths.sh
+        language: script
+        pass_filenames: false
+
+      - id: no-secrets
+        name: 凭证明文扫描
+        entry: tools/check_secrets.py
+        language: script
+        types: [text]

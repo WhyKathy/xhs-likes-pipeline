@@ -3,6 +3,6 @@ contact_links:
   - name: 使用问题 / 跑不起来
     url: https://github.com/WhyKathy/xhs-likes-pipeline#出问题怎么查
     about: 先看 README 的排障一节（取数断点、被要求验证、图片 403、队列卡住），再开 Issue。
-  - name: 先读流程规范
-    url: https://github.com/WhyKathy/xhs-likes-pipeline/blob/main/docs/%E6%B5%81%E7%A8%8B%E8%A7%84%E8%8C%83.md
-    about: 分支、提交、PR、发布规则都在这里；需求类改动要先改 PRD。
+  - name: 想提 PR 之前
+    url: https://github.com/WhyKathy/xhs-likes-pipeline/blob/main/CONTRIBUTING.md
+    about: 三条边界、环境、测试命令、提交前检查。先看这个，能省一轮来回。
