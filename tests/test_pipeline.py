@@ -115,7 +115,12 @@ class TestOcrAvailable(PipeCase):
         self.pipe.ocr_ok = True
         html = (FIX / "detail_image.html").read_text(encoding="utf-8")
         blocks = [("01.jpg", "第一张的文字"), ("02.jpg", "第二张的文字"), ("03.jpg", "第三张的文字")]
-        with self.fetch(html), self.download(), mock.patch.object(ocr, "run", return_value=(blocks, "")):
+        # CI 的 ubuntu job 没有 OCR 后端（backend()=none），但这里 mock 了 run，
+        # 语义上就是"OCR 可用"。同时固定 backend，让 pipeline_version 的断言
+        # 在本地与 CI 都成立，不依赖机器装了什么。
+        with self.fetch(html), self.download(), \
+             mock.patch.object(ocr, "run", return_value=(blocks, "")), \
+             mock.patch.object(ocr, "backend", return_value="vision"):
             res = self.pipe.process(IMG_ID, url_for(IMG_ID))
         self.assertEqual(res["status"], "ok")
         text = (store.note_dir(self.cfg.raw_dir, IMG_ID) / "ocr_text.md").read_text(encoding="utf-8")
