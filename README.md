@@ -228,7 +228,7 @@ xhs-likes-pipeline/
 │  └─ test_probe.py               #   探针：五选一结论的判定
 ├─ .github/                       # Issue / PR 模板
 ├─ .pre-commit-config.yaml        # 提交前闸门（私有路径 + 凭证扫描）
-├─ tools/                         # 闸门脚本：check_paths / check_secrets
+├─ tools/                         # 闸门（check_paths / check_secrets）与批量脚本（run_batch / backfill_ocr）
 ├─ docs/
 │  └─ index.html                  #   项目主页
 ├─ data/                          # 采集产物与浏览器 profile（gitignore）
@@ -265,6 +265,13 @@ xhs-likes-pipeline/
 | 图片全 403，或整篇只剩正文 | [图片整段 403 与「笔记暂时无法浏览」的区别](#图片整段-403-与笔记暂时无法浏览的区别) |
 | 队列一直显示 `processing`、进程已死 | `python3 -m service stats` 确认后 `revive`；根因见 v1.1 里程碑 |
 | 测试成片报错、`git commit` 失败 | [CONTRIBUTING「环境坑」](./CONTRIBUTING.md) |
+
+批量操作脚本（随仓库分发，`--help` 看全部参数）：
+
+```bash
+python3 tools/run_batch.py --help          # 不开 HTTP 服务，把队列跑到空
+python3 tools/backfill_ocr.py --help       # 给已落盘笔记补 OCR，不访问站点
+```
 
 ## 已知限制
 
