@@ -6,7 +6,8 @@
 ## [Unreleased]
 
 下一个版本 v1.1.0 的范围见[里程碑](https://github.com/WhyKathy/xhs-likes-pipeline/milestone/2)：
-OCR 质量测量（AC-7）、图片走浏览器通道、`processing` 残留自动回收、临时脚本归位、CI。
+OCR 质量测量（AC-7）、分类建议抽检（AC-8）、图片走浏览器通道、`processing` 残留自动回收、临时脚本归位、CI。
+AC-7 的 20 张标注集与 AC-8 的 30 篇人工判定需人工补入，工具已就绪、数据未补前不发布此版。
 
 ### 变更
 
@@ -14,6 +15,13 @@ OCR 质量测量（AC-7）、图片走浏览器通道、`processing` 残留自�
 - **提交前闸门改用 `pre-commit`**：原来靠 `git config core.hooksPath .githooks` 手动指目录，现在走标准做法 `pip install pre-commit && pre-commit install`，钩子定义在 `.pre-commit-config.yaml`，两个脚本在 `tools/`。
 - 闸门补两类拦截：`internal/`（内部文档）与 `browser-profile/`（登录态，原来只靠 `data/` 间接覆盖）。凭证扫描改为独立脚本，识别 `a1=`、`web_session=`、`xsec_token=` 的真实值形态，模板占位符不会误报。
 - **`requirements.txt` 不再是空的**：Playwright 从「代码里偷偷 import」变成显式声明的必需依赖。README 原来把「零第三方依赖」和「装油猴脚本」写成安装步骤，实际主路径早就需要浏览器驱动，照文档走会撞 `ModuleNotFoundError`。
+- **图片 403 降级到浏览器通道**：裸连接遇到 403 时在已登录页面内取图（TLS 指纹、cookie、Referer 都是浏览器的），不再在分钟级封锁窗口里秒级重试。实际通道写进 `meta.json` 的 `pipeline_version`（`media=direct|browser|mixed`），便于归因。两条通道仍受同一速率上限约束。
+- **`processing` 残留自动回收**：认领时记 `claimed_at`，新进程启动把超时作业（默认 15 分钟）放回队列，attempts 不增；老库自动加列，`kill -9` 后不必手工 `requeue`。
+- **会话到点给出续跑信息**：输出本轮完成数、队列剩余数、冷却建议和可复制命令，不再只报「到点了」。
+- **节奏判据能判红**：`pacing` 补 12 项单测，AC-18 从看运行日志变成能自动判定。判红暴露并修掉两处实现缺陷：jitter 向前抖会突破 60s 窗口上限、会话截止在睡眠前检查导致越线仍放行。
+- **离线测试进 CI**：GitHub Actions 在 ubuntu + macOS 的 Python 3.12 上跑全量；macOS 装 `ocrmac`，ubuntu 不装以验证降级。测试数从 135 增至 185。
+- **批量脚本随仓库分发**：`run_batch.py` / `backfill_ocr.py` 从被 gitignore 的 `data/` 移入 `tools/`，带 `--help` 与参数说明；新 clone 直接可用。
+- **tempfile 残留根因修复**：测试临时目录显式钉在 `.test-tmp`，`Config` 与 `tests` 职责边界写清，删除 `.gitignore` 的 `/????????` 兜底。
 
 ### 移除
 

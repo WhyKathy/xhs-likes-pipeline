@@ -23,7 +23,7 @@ closes #
 - [ ] `git status` 无 `data/`、`internal/`、`.env`、`*.log`
 - [ ] 行为有变 → 说明改了什么、对已有落盘数据有什么影响；行为没变 → 说明为何不用改
 - [ ] 涉及采集频率/顺序 → 已确认不会提高访问频率（这是能不能跑完的前提，不是性能项）
-- [ ] `python3 -m unittest discover -s tests -t .` 全绿（135 项）
+- [ ] `python3 -m unittest discover -s tests -t .` 全绿（185 项）
 
 ## 评审结论
 
