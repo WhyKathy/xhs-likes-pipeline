@@ -37,6 +37,12 @@ class TestSampling(unittest.TestCase):
         self.assertTrue(all(r["note_id"] for r in rows))
         self.assertEqual([r["note_id"] for r in rows], sorted(r["note_id"] for r in rows))
 
+    def test_include_pending_allows_unreviewed(self):
+        root = Path(tmpdir())
+        make_pool(root, 10, 2)
+        self.assertEqual(len(audit.eligible(root / "raw")), 2)
+        self.assertEqual(len(audit.eligible(root / "raw", include_pending=True)), 10)
+
     def test_sample_is_reproducible(self):
         root = Path(tmpdir())
         make_pool(root, 40, 40)

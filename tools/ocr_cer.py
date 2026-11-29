@@ -1,8 +1,8 @@
 """OCR 质量测量：字符错误率（CER）报告（AC-7）。
 
-标注集在 tests/fixtures/ocr/ 下按组放：
+标注集在 data/audit/ocr/ 下按组放（私有目录，不进仓库）：
 
-    tests/fixtures/ocr/
+    data/audit/ocr/
     ├─ normal/  01.png  01.txt  02.png  02.txt ...   # 印刷体清晰截图（计入均值）
     ├─ lowres/  01.png  01.txt ...                   # 低清，单独统计
     ├─ scaled/  01.png  01.txt ...                   # 截图缩放，单独统计
@@ -11,6 +11,9 @@
 每张图片配一个同名 .txt，内容是**人工逐字校对过**的参考文本。只有 normal 组
 计入 AC-7 的均值（≤5%）；其它组只分组统计，不拉高或拉低主指标。手写不在
 这个标注集里——它超出「印刷体清晰截图」的适用范围。
+
+参考文本必须与 OCR 独立产生：拿 OCR 自己的输出当参考会自证，CER 虚低到接近 0，
+数字没有意义。校对规范见 tests/fixtures/ocr/README.md（仓库只留方法，不放图）。
 
 用法：python3 tools/ocr_cer.py [--fixtures PATH] [--json]
 
@@ -30,6 +33,7 @@ sys.path.insert(0, str(ROOT))
 from service import ocr  # noqa: E402
 
 GROUPS = ("normal", "lowres", "scaled", "dark")
+IMAGE_EXTS = (".png", ".jpg", ".jpeg", ".webp")
 MIN_SAMPLES = 20
 MAX_MEAN_CER = 0.05
 MAX_SINGLE_CER = 0.12
@@ -76,7 +80,7 @@ def load_samples(root: Path) -> tuple[dict[str, list[tuple[str, str]]], list[str
         if not d.exists():
             problems.append(f"缺分组目录: {d}")
             continue
-        for img in sorted(p for p in d.iterdir() if p.suffix.lower() in (".png", ".jpg", ".jpeg")):
+        for img in sorted(p for p in d.iterdir() if p.suffix.lower() in IMAGE_EXTS):
             ref_path = img.with_suffix(".txt")
             if not ref_path.exists():
                 problems.append(f"缺人工校对文本: {ref_path}")
@@ -93,8 +97,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         description="用固定标注集测 OCR 的字符错误率（AC-7）。",
     )
     p.add_argument(
-        "--fixtures", type=Path, default=ROOT / "tests" / "fixtures" / "ocr",
-        help="标注集根目录（默认 tests/fixtures/ocr）",
+        "--fixtures", type=Path, default=ROOT / "data" / "audit" / "ocr",
+        help="标注集根目录（默认 data/audit/ocr，私有不进仓库）",
     )
     p.add_argument("--json", action="store_true", help="以 JSON 输出，便于存档")
     return p.parse_args(argv)
