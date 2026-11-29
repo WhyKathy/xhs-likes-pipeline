@@ -37,14 +37,18 @@ MIN_USABLE = 0.60
 VERDICTS = ("adopt", "rename", "unusable")
 
 
-def eligible(raw_dir: Path) -> list[dict]:
-    """已复核、且有分类建议的素材，按 note_id 排序保证抽样可复现。"""
+def eligible(raw_dir: Path, include_pending: bool = False) -> list[dict]:
+    """有分类建议的素材，按 note_id 排序保证抽样可复现。
+
+    默认只抽已复核的（原口径）。LLM 批量补跑后人工复核尚未做时用
+    --include-pending 抽建议本身，把「建议准不准」与「人复核了没」分开测。
+    """
     out = []
     for d in sorted(raw_dir.glob("note_*")):
         meta = store.read_meta(raw_dir, d.name[len("note_"):])
         if not meta:
             continue
-        if meta.get("review_status") != "confirmed":
+        if not include_pending and meta.get("review_status") != "confirmed":
             continue
         if not (meta.get("system_suggest_category") or "").strip():
             continue
@@ -69,6 +73,10 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     s.add_argument("--count", type=int, default=DEFAULT_COUNT, help=f"抽样篇数（默认 {DEFAULT_COUNT}）")
     s.add_argument("--data-dir", type=Path, default=ROOT / "data", help="数据根目录")
     s.add_argument("--out", type=Path, default=None, help="输出路径")
+    s.add_argument(
+        "--include-pending", action="store_true",
+        help="连未复核的也抽（LLM 刚补完建议、人工复核未做时用）",
+    )
     r = sub.add_parser("report", help="统计判定结果")
     r.add_argument("--src", type=Path, default=None, help="判定清单路径")
     return p.parse_args(argv)
@@ -76,7 +84,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 
 def cmd_sample(args) -> int:
     raw = args.data_dir / "raw"
-    pool = eligible(raw)
+    pool = eligible(raw, include_pending=args.include_pending)
     if len(pool) < args.count:
         print(
             f"[audit] 已复核且有建议的素材只有 {len(pool)} 篇，抽不出 {args.count} 篇；"

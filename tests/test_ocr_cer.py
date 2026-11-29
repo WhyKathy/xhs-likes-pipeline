@@ -10,7 +10,8 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
-from tools.ocr_cer import cer, edit_distance, load_samples  # noqa: E402
+from tests import tmpdir  # noqa: E402
+from tools.ocr_cer import GROUPS, cer, edit_distance, load_samples, parse_args  # noqa: E402
 
 
 class TestCER(unittest.TestCase):
@@ -34,24 +35,31 @@ class TestCER(unittest.TestCase):
 
 
 class TestFixturesGate(unittest.TestCase):
+    def test_default_fixtures_are_private(self):
+        # 图片与参考文本不进仓库；默认路径必须在 data/ 下
+        self.assertEqual(parse_args([]).fixtures, ROOT / "data" / "audit" / "ocr")
+
     def test_missing_dir_reports_problem(self):
-        samples, problems = load_samples(ROOT / "tests" / "fixtures" / "does-not-exist")
+        samples, problems = load_samples(Path(tmpdir()) / "does-not-exist")
         self.assertTrue(problems)
         self.assertTrue(all(not v for v in samples.values()))
 
     def test_empty_fixtures_reports_problem_without_faking(self):
-        samples, problems = load_samples(ROOT / "tests" / "fixtures" / "ocr")
-        # normal 组目前是空的（真实样本由人工补），脚本必须报问题而不是凑数
+        empty = Path(tmpdir()) / "empty"
+        for group in GROUPS:
+            (empty / group).mkdir(parents=True, exist_ok=True)
+        samples, problems = load_samples(empty)
         self.assertEqual(samples["normal"], [])
         self.assertTrue(any("为空" in p or "缺分组" in p or "缺人工校对" in p for p in problems))
 
     def test_script_exits_when_samples_missing(self):
+        empty_dir = Path(tmpdir()) / "empty"
         r = subprocess.run(
-            [sys.executable, str(ROOT / "tools" / "ocr_cer.py")],
+            [sys.executable, str(ROOT / "tools" / "ocr_cer.py"), "--fixtures", str(empty_dir)],
             capture_output=True, text=True, cwd=str(ROOT), timeout=30,
         )
         self.assertEqual(r.returncode, 2, r.stderr)
-        self.assertIn("为空", r.stderr)
+        self.assertIn("不存在", r.stderr)
 
 
 if __name__ == "__main__":
