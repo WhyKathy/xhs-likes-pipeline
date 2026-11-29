@@ -28,6 +28,11 @@ class Config:
         # 下一个测试 mkdtemp 就落在上一个测试的 tmp 里，层层嵌套：
         # .test-tmp/tmpA/tmp/tmpB/tmp/tmpC/… 路径一路涨到千字符，
         # 最后 sqlite 报 "unable to open database file"，看起来像代码坏了。
+        #
+        # 职责边界：这里只管**生产进程**（无参 Config）的 tempfile 落点。
+        # 测试进程由 tests/__init__.py 钉到 .test-tmp，且各测试显式传 dir
+        # 给 mkdtemp，两边互不覆盖。因为两边都显式指定目录，tempfile 永远
+        # 不需要探测系统临时目录，也就不会回退到 cwd 建 8 字符垃圾文件。
         self._pin_tempdir = data_dir is None and not env
         self.raw_dir = self.data_dir / "raw"
         self.state_dir = self.data_dir / "state"

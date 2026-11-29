@@ -8,12 +8,12 @@ from __future__ import annotations
 
 import json
 import sys
-import tempfile
 import unittest
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
+from tests import tmpdir  # noqa: E402
 from service import store  # noqa: E402
 
 
@@ -57,7 +57,7 @@ class TestTargetValidation(unittest.TestCase):
 
 class TestAtomicWrite(unittest.TestCase):
     def setUp(self):
-        self.tmp = tempfile.mkdtemp()
+        self.tmp = tmpdir()
         self.root = Path(self.tmp)
 
     def test_write_and_read(self):
@@ -82,7 +82,7 @@ class TestAtomicWrite(unittest.TestCase):
 
 class TestMeta(unittest.TestCase):
     def setUp(self):
-        self.tmp = tempfile.mkdtemp()
+        self.tmp = tmpdir()
         self.root = Path(self.tmp)
 
     def test_schema_version_and_key_order(self):
@@ -166,7 +166,7 @@ class TestMeta(unittest.TestCase):
 
 class TestRawAndOcr(unittest.TestCase):
     def setUp(self):
-        self.tmp = tempfile.mkdtemp()
+        self.tmp = tmpdir()
         self.root = Path(self.tmp)
         self.nid = "65f0a1c2d3e4f5a6b7c8d9e0"
 

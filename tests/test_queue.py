@@ -10,12 +10,12 @@ from __future__ import annotations
 
 import sqlite3
 import sys
-import tempfile
 import unittest
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
+from tests import tmpdir  # noqa: E402
 from service.queue import Queue  # noqa: E402
 
 
@@ -25,7 +25,7 @@ def url_for(i: int) -> str:
 
 class QueueOrderCase(unittest.TestCase):
     def setUp(self):
-        self.tmp = Path(tempfile.mkdtemp())
+        self.tmp = Path(tmpdir())
         self.q = Queue(self.tmp / "queue.sqlite")
 
     # 不写 tearDown：本机安全策略会拦 rmdir/unlink，删临时目录只会让测试

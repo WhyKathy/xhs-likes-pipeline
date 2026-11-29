@@ -7,13 +7,13 @@
 from __future__ import annotations
 
 import sys
-import tempfile
 import unittest
 from pathlib import Path
 from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
+from tests import tmpdir  # noqa: E402
 from service import detail, downloader, ocr, store  # noqa: E402
 from service.config import Config  # noqa: E402
 from service.queue import Queue  # noqa: E402
@@ -37,7 +37,7 @@ def fake_download(url: str, dest_dir, index: int, timeout: float = 30.0):
 
 class PipeCase(unittest.TestCase):
     def setUp(self):
-        self.tmp = tempfile.mkdtemp()
+        self.tmp = tmpdir()
         self.cfg = Config(self.tmp).ensure()
         self.cfg.token = "t"
         self.queue = Queue(self.cfg.queue_db)
