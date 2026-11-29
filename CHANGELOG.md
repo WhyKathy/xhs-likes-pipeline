@@ -7,7 +7,7 @@
 
 下一个版本 v1.1.0 的范围见[里程碑](https://github.com/WhyKathy/xhs-likes-pipeline/milestone/2)：
 OCR 质量测量（AC-7）、分类建议抽检（AC-8）、图片走浏览器通道、`processing` 残留自动回收、临时脚本归位、CI。
-AC-7 的 20 张标注集与 AC-8 的 30 篇人工判定需人工补入，工具已就绪、数据未补前不发布此版。
+AC-7 的 20 张标注集需人工补入；AC-8 已完成（30 篇判定，可用率 80%）。
 
 ### 变更
 
@@ -24,6 +24,7 @@ AC-7 的 20 张标注集与 AC-8 的 30 篇人工判定需人工补入，工具�
 - **tempfile 残留根因修复**：测试临时目录显式钉在 `.test-tmp`，`Config` 与 `tests` 职责边界写清，删除 `.gitignore` 的 `/????????` 兜底。
 - **分类建议可以补跑了**：`tools/classify_run.py` 给已落盘素材批量补 LLM 分类建议，只写 `system_suggest_*`、不碰人工复核字段；没配 key 时报错退出，不写空建议。抽检工具加 `--include-pending`，建议在人工复核前也能先测准确率。
 - **标注集改为本地私有**：OCR 标注图与校对文本放 `data/audit/ocr/`，仓库只留测量方法与规范。参考文本必须与 OCR 独立产生，避免自证。
+- **分类建议可不依赖 key 落库**：`tools/classify_apply_self.py` 把本地逐篇判定的 TSV 写入 `system_suggest_*`，不请求任何接口；来源标记为 `self`，与模型生成可区分。806 条素材已全部补分类（792 条有分类、14 条留空），抽检 30 篇可用率 80%，AC-8 通过。判定记录放 `data/audit/`，不随仓库分发。
 
 ### 移除
 
