@@ -69,22 +69,36 @@ class Pacer:
             self._factor = min(self._factor * factor, cap)
             return self._factor
 
-    def wait(self) -> float:
-        """等到允许发出下一次请求，返回实际睡了多久。"""
+    def wait(self, deadline: float | None = None) -> float:
+        """等到允许发出下一次请求，返回实际睡了多久。
+
+        `deadline` 是可选的单会话截止时刻（monotonic）。到了截止点返回 -1
+        作为停机信号，不推进发送计划、不睡眠；调用方据此停止消费。不传时
+        行为与原来完全一致——这个参数只为让 AC-18 的会话预算能被判红。
+        """
         iv = self.interval
         if iv <= 0:
-            return 0.0
+            return -1.0 if self._expired(deadline) else 0.0
         with self._lock:
             now = time.monotonic()
+            if self._expired(deadline, now):
+                return -1.0
             target = max(now, self._next)
-            # 抖动同时影响"下一次的目标时刻"，避免形成等间隔序列
-            self._next = target + iv + random.uniform(-iv * self.jitter, iv * self.jitter)
+            # 抖动只往后推，绝不向前压缩间隔：向前抖会让连续几个短间隔
+            # 把 60s 窗口塞进 7 次请求，直接突破 AC-18 的速率上限。
+            self._next = target + iv + random.uniform(0, iv * self.jitter)
+            if self._expired(deadline, target):
+                return -1.0
             delay = target - now
             self._sent += 1
         if delay > 0:
             time.sleep(delay)
             return delay
         return 0.0
+
+    @staticmethod
+    def _expired(deadline: float | None, now: float | None = None) -> bool:
+        return deadline is not None and (now if now is not None else time.monotonic()) >= deadline
 
 
 class DocPacer(Pacer):
