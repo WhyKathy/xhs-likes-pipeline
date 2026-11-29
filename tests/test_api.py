@@ -8,13 +8,14 @@ from __future__ import annotations
 
 import json
 import sys
-import tempfile
 import unittest
 import urllib.error
 import urllib.request
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from tests import tmpdir  # noqa: E402
 
 from service.config import Config  # noqa: E402
 from service.httpapi import create_server, serve_in_thread  # noqa: E402
@@ -37,7 +38,7 @@ def item(note_id: str, token: str = "T1") -> dict:
 
 class ApiCase(unittest.TestCase):
     def setUp(self):
-        self.tmp = tempfile.mkdtemp()
+        self.tmp = tmpdir()
         self.cfg = Config(self.tmp).ensure()
         self.cfg.token = TOKEN
         self.queue = Queue(self.cfg.queue_db)

@@ -67,7 +67,7 @@ python3 -m service probe "https://www.xiaohongshu.com/explore/<id>?xsec_token=..
 
 | 现象 | 原因 | 处理 |
 | --- | --- | --- |
-| 全量测试成片报 `unable to open database file` / `os.replace` 失败 | 系统 `/tmp` 不可用，或 `tempfile` 探测回退到项目根 | 设 `TMPDIR=$PWD/data/tmp`；项目根出现 8 字符 4 字节文件就是它干的 |
+| 全量测试成片报 `unable to open database file` / `os.replace` 失败 | 系统 `/tmp` 不可用，或 `tempfile` 探测回退到项目根 | 测试已显式钉到 `.test-tmp`（不依赖系统 `/tmp`），正常不会再触发；若仍出现，检查是否绕过了 `tests/__init__.py` 单文件直跑 |
 | `git commit` 报 `Unable to create .git/index.lock: File exists` | 上一次提交被中断留下锁 | 确认没有 git 进程后 `rm -f .git/index.lock` |
 | 测试看起来"卡住" | OCR 真跑，单条 5–8s，135 项约 3 分钟 | 命令超时给到 600s，不要用默认 120s |
 | 采集时图片 100% 403 | CDN 对单客户端的短时限速（约 12 分钟自愈） | 拿一条 URL 在干净进程试一次；200 就继续跑，别改下载器 |
