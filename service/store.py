@@ -21,6 +21,10 @@ from typing import Any
 
 SCHEMA_VERSION = 3
 
+# 只有真拿到正文的状态才算处理完毕。partial 是"正文在、附图/OCR/评论缺一部分"，
+# 半成品也是成品，不该被反复重抓。
+DONE_STATUS = ("ok", "partial")
+
 # note_id 在小红书是 24 位十六进制。放宽到 16–32 位，避免个别形态被误拒。
 NOTE_ID_RE = re.compile(r"^[0-9a-f]{16,32}$", re.I)
 
@@ -171,13 +175,37 @@ def read_meta(root: Path, note_id: str) -> dict | None:
 
 
 def is_done(root: Path, note_id: str) -> bool:
-    """幂等判定的唯一依据：目录存在且 meta 可解析。
+    """幂等判定的唯一依据：meta 可解析，且这条数据本身是可用的。
 
-    不看 source_status —— 抓失败（invalid）也算处理过，重跑要显式触发，
-    否则每次打开赞过页都会对同一批失效笔记重复请求，纯属给风控送特征。
+    `source_status=invalid` 不算完成。之前只看"meta 在不在"，结果踩了一次：
+    抓取通道坏掉时，774 条全被写成 invalid 占位；修好通道后重跑，processed
+    在 0.0 秒内集体"完成"——因为占位 meta 还在，`is_done` 直接跳过。队列显示
+    满了，库里一片空。占位 meta 是"这篇我赞过但现在打不开"的可见性记录，
+    不是完成凭据，两件事必须分开判。
+
+    同样地，"图一张都没下到"的 partial 也不算完成。图片不是附件——图里常有
+    字，丢了图等于丢了正文的一部分。实测有一批 18 条在某时间窗口里图片全挂，
+    被标成 partial 之后就地固化，没有任何人会回来补。
+
+    失效笔记的重复请求由队列控制（invalid → dead，不自动重试，人工 revive），
+    不靠这里挡。
     """
     meta = read_meta(root, note_id)
-    return bool(meta and meta.get("note_id") == note_id)
+    if not meta or meta.get("note_id") != note_id:
+        return False
+    status = meta.get("source_status")
+    if status not in DONE_STATUS:
+        return False
+
+    # 正文说有图、实际没落全：这是缺数据，不是"完成得差一点"。
+    # 判据对两种笔记都成立，不再限定图文：视频笔记的 image_count 是封面数（恒 1），
+    # media 是封面那一项，所以"封面没下到"同样是 image_count > len(media)。
+    # 依据是全量 806 条实测——771 条 ok 的 image_count 与媒体数逐条相等，
+    # 没有一条反例，说明这个等式是这个 schema 的不变式。
+    # 早先只判图文，导致 27 条视频笔记（403 窗口期采的，0 媒体）被当完成永久固化。
+    if int(meta.get("image_count") or 0) > len(meta.get("media") or []):
+        return False
+    return True
 
 
 def new_meta(

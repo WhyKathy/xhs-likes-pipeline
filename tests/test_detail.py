@@ -45,6 +45,32 @@ class TestExtractState(unittest.TestCase):
         with self.assertRaises(detail.DetailError):
             detail.extract_state("<script>window.__INITIAL_STATE__={oops</script>")
 
+    def test_tolerates_empty_js_map_literal(self):
+        """`new Map([])` 不能连累整页 state。
+
+        真实踩坑（2026-11-28）：AiNoteDetailStore 里一个空的 new Map([]) 让
+        31KB 的 state 整体 JSON 解析失败，而真正要的 note.noteDetailMap 就在
+        同一段里、数据完好。报错指向 JSON 语法，完全看不出是它干的。
+        """
+        html = (
+            "<script>window.__INITIAL_STATE__="
+            '{"note":{"noteDetailMap":{"abc":{"note":{"noteId":"abc"}}}},'
+            '"AiNoteDetailStore":{"noteDetailMap":new Map([])}};'
+            "</script>"
+        )
+        state = detail.extract_state(html)
+        self.assertIn("abc", state["note"]["noteDetailMap"])
+        self.assertEqual(state["AiNoteDetailStore"]["noteDetailMap"], {})
+
+    def test_tolerates_non_empty_js_map_literal(self):
+        """带内容的 Map 也要能转成对象，且值不被改坏。"""
+        html = (
+            "<script>window.__INITIAL_STATE__="
+            '{"m":new Map([["a",1],["b",{"c":2}]])}'
+            "</script>"
+        )
+        self.assertEqual(detail.extract_state(html), {"m": {"a": 1, "b": {"c": 2}}})
+
 
 class TestParseImageNote(unittest.TestCase):
     @classmethod

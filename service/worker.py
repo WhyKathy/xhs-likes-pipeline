@@ -12,7 +12,8 @@ from pathlib import Path
 from typing import Callable
 from urllib.parse import parse_qs, urlparse
 
-from . import __version__, classifier, detail, downloader, ocr, store
+from . import __version__, classifier, detail, downloader, ocr, pacing, store
+from .detail import SiteRestricted
 from .config import Config
 from .queue import Queue
 
@@ -48,6 +49,7 @@ class Pipeline:
         enable_ocr: bool = True,
         enable_llm: bool = True,
         log: Callable[[str], None] | None = None,
+        fetcher: Callable[[str], str] | None = None,
     ):
         self.cfg = cfg
         self.queue = queue
@@ -55,17 +57,28 @@ class Pipeline:
         self.enable_ocr = enable_ocr
         self.enable_llm = enable_llm
         self._log = log or (lambda m: None)
+        # 注入抓取器。默认是匿名 urllib（实测拿不到正文），传 BrowserFetch 才能取到。
+        # 不在构造时绑定 detail.fetch_html：保持"每次调用现取"，否则测试里 patch
+        # 模块函数会失效，而且会让"换抓取实现"变成必须重启进程。
+        self.fetcher = fetcher
 
         self.ocr_ok, self.ocr_note = ocr.status() if enable_ocr else (False, "已禁用")
         self.llm_cfg = classifier.load_config(cfg.state_dir) if enable_llm else classifier.LLMConfig()
+
+        # 连续"抓不到正文"的计数。单条失败可能只是这篇有问题，连着几条就是
+        # 环境在变——用来在明确被转到验证页之前就降速、必要时停机。
+        self._soft_fails = 0
 
     # ------------------------------------------------------------ 快照
 
     def capability_tag(self) -> str:
         """写进 pipeline_version。目的是日后能回答"这批 meta 是在什么条件下生成的"。"""
-        o = "paddle" if self.ocr_ok else "none"
+        o = ocr.backend() if self.ocr_ok else "none"
         l = self.llm_cfg.model if self.llm_cfg.configured else "none"
-        return f"{__version__};ocr={o};llm={l}"
+        # 抓取方式要记：匿名与浏览器取到的正文完整性不同，日后比对数据时
+        # 不看这一位就分不清"这批为什么没有正文"。
+        f = "browser" if self.fetcher else "anon"
+        return f"{__version__};ocr={o};llm={l};fetch={f}"
 
     # ------------------------------------------------------------ 单篇
 
@@ -93,6 +106,11 @@ class Pipeline:
             html = self._fetch(note_id, token, source_of(source_url))
         except PermanentFailure as e:
             return self._write_invalid(note_id, source_url, capture_via, str(e))
+        except detail.NoteUnavailable as e:
+            # 单条不可浏览（token 过期/已删除/300031）。不是环境问题：
+            # 记 invalid 等下一次采集拿到新 token 时由 enqueue 复活，
+            # 绝不能进 _soft_fails——那会把整个会话判成被风控。
+            return self._write_invalid(note_id, source_url, capture_via, f"笔记不可浏览（{e}）")
         except detail.DetailError as e:
             return self._write_invalid(note_id, source_url, capture_via, f"详情抓取失败: {e}")
 
@@ -115,13 +133,18 @@ class Pipeline:
         last: Exception | None = None
         for i in range(len(self.backoff) + 1):
             try:
-                return detail.fetch_html(url)
+                return (self.fetcher or detail.fetch_html)(url)
             except detail.DetailError as e:
                 last = e
                 if not e.retryable or i >= len(self.backoff):
                     raise
+                # 早期征兆：一次"读不到正文"就把两条通道一起降速。等到页面
+                # 明确被转到验证页再降就晚了，那时账号已经被标记。
+                doc_f, _ = pacing.slowdown(1.5)
+                self._log(
+                    f"  {note_id} 抓取失败（{e}），降速到 {doc_f:g}× 后 {self.backoff[i]:g}s 重试"
+                )
                 wait = self.backoff[i]
-                self._log(f"  {note_id} 抓取失败（{e}），{wait:g}s 后重试")
                 if wait:
                     time.sleep(wait)
         raise detail.DetailError(str(last), retryable=False)
@@ -172,6 +195,12 @@ class Pipeline:
                 if p["note_type"] != "video":
                     ok_imgs.append(path)
             if bad_list:
+                # 原因必须落日志：只说"N/N 张失败"时，分不清是 CDN 403、超时，
+                # 还是本地写盘失败，排查只能靠猜。
+                for idx, src, why in bad_list[:3]:
+                    self._log(f"  {note_id} 图{idx} 失败：{why}（{src[:60]}）")
+                if len(bad_list) > 3:
+                    self._log(f"  {note_id} 另有 {len(bad_list) - 3} 张失败，原因同类")
                 partial_reasons.append(f"{len(bad_list)}/{len(p['images'])} 张图片下载失败")
 
         # ---- OCR
@@ -184,7 +213,12 @@ class Pipeline:
                 if note:
                     partial_reasons.append(note)
                 if ocr_written == 0 and not note:
-                    partial_reasons.append("OCR 未识别出文字")
+                    # 纯照片笔记本来就没有字，这不叫缺陷。以前这里记 partial，
+                    # 结果大量正常笔记被标成 partial，真正该看的缺口反而被淹没。
+                    # 留一行日志就够——要查有没有漏字，看 ocr_text.md 在不在。
+                    self._log(
+                        f"  {note_id} OCR 未识别出文字（{len(ok_imgs)} 张图，可能是纯照片）"
+                    )
             else:
                 # OCR 整体不可用是环境问题，不是这篇的问题。记在 pipeline_version 里，
                 # 不把每一条都打成 partial —— 否则 partial 就失去筛选意义了。
@@ -223,7 +257,7 @@ class Pipeline:
                 "collect_count": p["collect_count"],
                 "comment_count": p["comment_count"],
                 "comment_captured_count": comment_count,
-                "image_count": len(media),
+                "image_count": len(p["images"]),
                 "content_hash": store.content_hash(p["title"], p["desc"]),
                 "source_status": "partial" if partial_reasons else "ok",
                 "media": media,
@@ -285,15 +319,40 @@ class Pipeline:
                 job.get("capture_via") or "xhr",
                 job.get("comments") or [],
             )
+        except SiteRestricted as e:
+            # 整个会话被风控：这条不是"失败"，是环境变了。放回队列且不消耗
+            # attempts，然后把异常抛给上层停机——继续请求只会让标记更重。
+            self._log(f"  {note_id} 风控中断: {e}")
+            self.queue.requeue(note_id, str(e), attempts - 1)
+            raise
         except Exception as e:  # 未预期异常：不吞，但要记进队列而不是让线程死掉
             self._log(f"  {note_id} 处理异常: {e!r}")
             self.queue.fail(note_id, repr(e), attempts, dead=attempts >= 3)
             return True
 
         st = res["status"]
+        if st == "invalid" and str(res.get("reason", "")).startswith("详情抓取失败"):
+            # 连着几篇都读不到正文，说明不是这几篇的问题，是环境在变。
+            # 主动停机比等着被转到验证页好：前者只是慢，后者账号被标记。
+            self._soft_fails += 1
+            if self._soft_fails >= 3:
+                self.queue.requeue(note_id, res["reason"], attempts - 1)
+                doc_f, _ = pacing.slowdown(2.0)
+                raise SiteRestricted(
+                    f"连续 {self._soft_fails} 篇抓不到正文，已降速到 {doc_f:g}× 并停机"
+                )
+        else:
+            self._soft_fails = 0
+
         if st == "rejected":
-            # 可恢复：链接里可能还没有 token，等脚本下次补
-            self.queue.requeue(note_id, res["reason"], attempts)
+            # 可恢复：链接里可能还没有 token，等脚本下次补。重投是幂等的
+            # （enqueue 遇到 dead 会按新链接复活），所以来回几次仍拿不到 token
+            # 就先记 dead 停下来——不设上限的话，一批无 token 的记录会在
+            # 只剩它们的时候把队列变成 CPU 空转，而这件事不会有任何报错。
+            if attempts >= 5:
+                self.queue.fail(note_id, res["reason"], attempts, dead=True)
+            else:
+                self.queue.requeue(note_id, res["reason"], attempts)
         elif st == "invalid":
             # 不可恢复（删除/私密/token 失效）。不自动重试，等人工 revive。
             self.queue.fail(note_id, res["reason"], attempts, dead=True)
@@ -319,11 +378,25 @@ class WorkerThread(threading.Thread):
         while not self._stop.is_set():
             try:
                 did = self.pipeline.run_once()
+            except SiteRestricted as e:
+                # 风控不是普通异常：继续跑只会把登录态标记得更重。
+                # 停机而不是空转，把决定权交回给人（冷却后再启动）。
+                self._log(f"[worker] 风控中断，已停止消费: {e}")
+                self._stop.set()
+                return
             except Exception as e:
                 self._log(f"[worker] 循环异常: {e!r}")
                 did = False
             if did:
                 self.processed += 1
+                budget = pacing.session_budget_minutes()
+                if budget and pacing.elapsed_minutes() >= budget:
+                    self._log(
+                        f"[worker] 已跑 {pacing.elapsed_minutes():.0f} 分钟，达到单次会话上限 "
+                        f"{budget:g} 分钟，停止消费。歇一会再启动即可续。"
+                    )
+                    self._stop.set()
+                    return
                 continue
             self._stop.wait(self.poll_interval)
         self._log("[worker] 停止")

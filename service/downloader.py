@@ -7,11 +7,12 @@
 
 from __future__ import annotations
 
+import time
 import urllib.error
 import urllib.request
 from pathlib import Path
 
-from . import store
+from . import pacing, store
 
 _UA = (
     "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 "
@@ -73,8 +74,23 @@ def download(url: str, dest_dir: Path, index: int, timeout: float = 30.0) -> tup
     return dest, len(data)
 
 
-def download_all(urls: list[str], dest_dir: Path) -> tuple[list[tuple[int, Path, str]], list[tuple[int, str, str]]]:
+# 退避序列（秒）。总窗口约 10s：实测 403 的封锁窗口在秒级，0.6/1.2s 这种
+# 短退避落在窗口内，三次尝试全部失败，等于没有重试。
+_RETRY_DELAYS = (1.2, 3.0, 6.0)
+
+
+def download_all(
+    urls: list[str],
+    dest_dir: Path,
+    retries: int = 3,
+) -> tuple[list[tuple[int, Path, str]], list[tuple[int, str, str]]]:
     """按顺序下载全部。单张失败不影响其它（PRD：partial 是正常状态）。
+
+    重试不是可选优化：图片是正文的一部分（图里常有字），一次网络抖动就把
+    这张图永久丢掉、只留一个 partial 记录，之后没人会回来补。
+
+    `retries` 是重试次数，实际尝试 = retries + 1。每次重试的等待取
+    `_RETRY_DELAYS`，超出长度后沿用最后一个值。
 
     返回 (成功列表[(序号, 路径, 源URL)], 失败列表[(序号, 源URL, 原因)])。
     """
@@ -83,9 +99,21 @@ def download_all(urls: list[str], dest_dir: Path) -> tuple[list[tuple[int, Path,
     ok: list[tuple[int, Path, str]] = []
     bad: list[tuple[int, str, str]] = []
     for i, u in enumerate(urls, 1):
-        try:
-            p, _ = download(u, dest_dir, i)
-            ok.append((i, p, u))
-        except DownloadError as e:
-            bad.append((i, u, str(e)))
+        # 图片是独立的一条通道：一篇 18 图的笔记原本会在两秒内打 18 个请求，
+        # 实测这正是最先被 403 的地方。速率由 pacing.IMG 统一管。
+        if i > 1:
+            pacing.IMG.wait()
+        last: str = ""
+        for attempt in range(retries + 1):
+            try:
+                p, _ = download(u, dest_dir, i)
+                ok.append((i, p, u))
+                break
+            except DownloadError as e:
+                last = str(e)
+                if attempt < retries:
+                    delay = _RETRY_DELAYS[min(attempt, len(_RETRY_DELAYS) - 1)]
+                    time.sleep(delay)
+        else:
+            bad.append((i, u, last))
     return ok, bad

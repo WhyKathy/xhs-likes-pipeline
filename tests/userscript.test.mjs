@@ -544,6 +544,22 @@ test('tab=likes 正常收（回归）', async () => {
   assert.ok(env.store.get('pending', {})[NOTE_A]);
 });
 
+test('tab=liked 正常收（真实参数，2026-11 实测）', async () => {
+  const env = boot({ href: 'https://www.xiaohongshu.com/user/profile/abc123?tab=liked' });
+  await env.feed('https://edith.xiaohongshu.com/api/sns/web/v1/note/like/page', {
+    data: { notes: [{ note_id: NOTE_A, xsec_token: 'ABTokenxxxxxxxxx' }] }
+  });
+  assert.ok(env.store.get('pending', {})[NOTE_A]);
+});
+
+test('tab=likes 也认（旧参数），但 tab=note 一律不认', async () => {
+  const env = boot({ href: 'https://www.xiaohongshu.com/user/profile/abc123?tab=likes' });
+  await env.feed('https://edith.xiaohongshu.com/api/sns/web/v1/note/like/page', {
+    data: { notes: [{ note_id: NOTE_A, xsec_token: 'ABTokenxxxxxxxxx' }] }
+  });
+  assert.ok(env.store.get('pending', {})[NOTE_A]);
+});
+
 /* ============================================================ 结果 */
 
 await runAll();

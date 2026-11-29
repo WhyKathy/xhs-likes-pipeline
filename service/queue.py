@@ -19,6 +19,13 @@ from . import store
 
 _STATUSES = ("queued", "processing", "done", "failed", "dead")
 
+# 消费顺序的随机键。为什么不让它等于入库顺序：入库顺序就是「赞过」列表的
+# 滚动顺序，也就是点赞时间的近似逆序。按它逐条访问，等于把「我点赞的时间线」
+# 完整地按顺序念给站点听一遍——这是形态特征，不是速率问题，降速也降不掉。
+# 随机键在入队时定一次，之后稳定不变，所以既打散了顺序，又不会出现
+# 「同一条被反复抽中」的饥饿问题（ORDER BY RANDOM() 每次重抽，会有这个毛病）。
+_RAND_SQL = "(abs(random() % 1000000) / 1000000.0)"
+
 
 class Queue:
     def __init__(self, db_path: Path):
@@ -56,6 +63,7 @@ class Queue:
                     status      TEXT NOT NULL DEFAULT 'queued',
                     attempts    INTEGER NOT NULL DEFAULT 0,
                     last_error  TEXT NOT NULL DEFAULT '',
+                    shuffle_key REAL NOT NULL DEFAULT 0,
                     created_at  TEXT NOT NULL,
                     updated_at  TEXT NOT NULL
                 )
@@ -68,6 +76,14 @@ class Queue:
             cols = {r["name"] for r in c.execute("PRAGMA table_info(jobs)").fetchall()}
             if "comments" not in cols:
                 c.execute("ALTER TABLE jobs ADD COLUMN comments TEXT NOT NULL DEFAULT '[]'")
+
+            # 老库升级：加 shuffle_key，并给存量行补随机键。不补的话它们的键
+            # 全是默认值 0，等于整队存量仍然按老顺序排在最前面，打乱只对新入库生效。
+            if "shuffle_key" not in cols:
+                c.execute("ALTER TABLE jobs ADD COLUMN shuffle_key REAL NOT NULL DEFAULT 0")
+            c.execute(f"UPDATE jobs SET shuffle_key = {_RAND_SQL} WHERE shuffle_key <= 0")
+            # 索引必须建在加列之后：老库第一次升级时这一列还不存在
+            c.execute("CREATE INDEX IF NOT EXISTS idx_jobs_pick ON jobs(status, shuffle_key)")
 
     # ------------------------------------------------------------ 入队
 
@@ -92,8 +108,8 @@ class Queue:
             if row is None:
                 c.execute(
                     "INSERT INTO jobs (note_id, batch_id, source_url, capture_via, hint,"
-                    " comments, status, attempts, last_error, created_at, updated_at)"
-                    " VALUES (?,?,?,?,?,?, 'queued', 0, '', ?, ?)",
+                    " comments, status, attempts, last_error, shuffle_key, created_at, updated_at)"
+                    f" VALUES (?,?,?,?,?,?, 'queued', 0, '', {_RAND_SQL}, ?, ?)",
                     (
                         note_id,
                         batch_id,
@@ -108,10 +124,12 @@ class Queue:
                 return "created"
 
             if row["status"] in ("failed", "dead"):
-                # 重投时用新链接覆盖旧的：token 会过期，旧链接可能已经废了
+                # 重投时用新链接覆盖旧的：token 会过期，旧链接可能已经废了。
+                # 顺带换一把随机键，让它落回队列的随机位置而不是老位置。
                 c.execute(
                     "UPDATE jobs SET status='queued', source_url=?, batch_id=?,"
-                    " capture_via=?, comments=?, last_error='', updated_at=? WHERE note_id=?",
+                    " capture_via=?, comments=?, last_error='',"
+                    f" shuffle_key={_RAND_SQL}, updated_at=? WHERE note_id=?",
                     (source_url, batch_id, capture_via, cjson, now, note_id),
                 )
                 return "queued"
@@ -121,11 +139,16 @@ class Queue:
     # ------------------------------------------------------------ 消费
 
     def claim_next(self) -> dict | None:
-        """原子取一条。BEGIN IMMEDIATE 让「选中 + 标记」不可被打断。"""
+        """原子取一条。BEGIN IMMEDIATE 让「选中 + 标记」不可被打断。
+
+        排序键是 shuffle_key 而不是 created_at：入库时间恒等于点赞时间线上的
+        位置，按它取等于按点赞顺序逐条访问（见文件头 _RAND_SQL 的说明）。
+        rowid 只做兜底，防止键恰好相等时顺序不确定。
+        """
         with self._conn() as c:
             c.execute("BEGIN IMMEDIATE")
             row = c.execute(
-                "SELECT * FROM jobs WHERE status='queued' ORDER BY created_at, rowid LIMIT 1"
+                "SELECT * FROM jobs WHERE status='queued' ORDER BY shuffle_key, rowid LIMIT 1"
             ).fetchone()
             if row is None:
                 return None
@@ -146,8 +169,18 @@ class Queue:
         self._update(note_id, "dead" if dead else "failed", attempts, error[:500])
 
     def requeue(self, note_id: str, error: str, attempts: int) -> None:
-        """软失败（可重试）：放回队列，等下一轮。"""
-        self._update(note_id, "queued", attempts, error[:500])
+        """软失败（可重试）：放回队列，等下一轮。
+
+        换一把新随机键：留着旧键的话，一条软失败的记录很可能仍排在队头，
+        下一秒又被抽中，变成「同一条连打」——这既是最像爬虫的节奏，也把
+        退避时间白白浪费掉了。
+        """
+        with self._conn() as c:
+            c.execute(
+                f"UPDATE jobs SET status='queued', attempts=?, last_error=?,"
+                f" shuffle_key={_RAND_SQL}, updated_at=? WHERE note_id=?",
+                (attempts, error[:500], store.now_iso(), note_id),
+            )
 
     def _update(self, note_id: str, status: str, attempts: int, error: str) -> None:
         assert status in _STATUSES
@@ -196,20 +229,48 @@ class Queue:
             ).fetchall()
             return [dict(r) for r in rows]
 
+    def reopen(self, note_ids: list[str]) -> int:
+        """把已完成的作业重新排队。用于「队列说完成了、落盘其实不完整」。
+
+        和 revive 分开：revive 处理的是 failed/dead（请求失败），这里处理的是
+        done 但缺数据（请求成功、媒体没落全）。合并成一个命令的后果是，
+        一次「补缺口」会把所有失败条目也重打一遍。
+        """
+        if not note_ids:
+            return 0
+        n = 0
+        with self._conn() as c:
+            for nid in note_ids:
+                cur = c.execute(
+                    f"UPDATE jobs SET status='queued', attempts=0, shuffle_key={_RAND_SQL},"
+                    " last_error='', updated_at=? WHERE note_id=? AND status='done'",
+                    (store.now_iso(), nid),
+                )
+                n += cur.rowcount
+        return n
+
+    def done_ids(self) -> list[str]:
+        with self._conn() as c:
+            return [r["note_id"] for r in c.execute("SELECT note_id FROM jobs WHERE status='done'")]
+
     def revive(self, note_ids: list[str] | None = None) -> int:
-        """把 failed/dead 重新排队。人工排障后手动触发（PRD：失效条目不自动重试）。"""
+        """把 failed/dead 重新排队。人工排障后手动触发（PRD：失效条目不自动重试）。
+
+        复活时重掷随机键：一批人工作业如果按原键排，等于又把「同一时间段的一批」
+        连着打一遍，刚冷却完就重演一次同样的访问形态。
+        """
         with self._conn() as c:
             if note_ids:
                 q = ",".join("?" * len(note_ids))
                 cur = c.execute(
-                    f"UPDATE jobs SET status='queued', attempts=0, updated_at=?"
-                    f" WHERE note_id IN ({q}) AND status IN ('failed','dead')",
+                    f"UPDATE jobs SET status='queued', attempts=0, shuffle_key={_RAND_SQL},"
+                    f" updated_at=? WHERE note_id IN ({q}) AND status IN ('failed','dead')",
                     (store.now_iso(), *note_ids),
                 )
             else:
                 cur = c.execute(
-                    "UPDATE jobs SET status='queued', attempts=0, updated_at=?"
-                    " WHERE status IN ('failed','dead')",
+                    f"UPDATE jobs SET status='queued', attempts=0, shuffle_key={_RAND_SQL},"
+                    " updated_at=? WHERE status IN ('failed','dead')",
                     (store.now_iso(),),
                 )
             return cur.rowcount

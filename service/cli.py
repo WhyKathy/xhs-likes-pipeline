@@ -5,6 +5,7 @@
     python -m service stats      # 队列统计
     python -m service dead       # 列出失效条目
     python -m service revive     # 重新排队失效条目
+    python -m service refetch    # 重新排队「已完成但媒体没落全」的条目
     python -m service reparse    # 用存档 HTML 重新解析（改了解析规则后回填）
     python -m service probe URL  # 匿名抓一条笔记，诊断卡在哪一步（不写数据）
     python -m service capture    # 开浏览器扫码登录，自动采集赞过页
@@ -51,6 +52,16 @@ def cmd_serve(args) -> int:
     load_or_create_token(cfg)
     queue = Queue(cfg.queue_db)
 
+    fetcher = None
+    if not args.no_browser:
+        # 默认走浏览器。原因不是偏好而是事实：匿名 GET 带 token 只能拿到一个
+        # 没有 note 数据的壳（实测 806 条里绝大多数），正文是登录后服务端才渲染的。
+        # 默认关掉浏览器等于默认让队列空转并把每条都判成 invalid——这个坑已经
+        # 踩过一次，所以把安全的那条设为默认。
+        from .browser import BrowserFetch
+
+        fetcher = BrowserFetch(cfg.data_dir / "browser-profile", _log, headless=args.headless)
+
     pipe = Pipeline(
         cfg,
         queue,
@@ -58,6 +69,7 @@ def cmd_serve(args) -> int:
         enable_ocr=not args.no_ocr,
         enable_llm=not args.no_llm,
         log=_log,
+        fetcher=fetcher,
     )
 
     print(
@@ -66,6 +78,10 @@ def cmd_serve(args) -> int:
     )
     print(
         f"[init] LLM  {'已配置 ' + pipe.llm_cfg.model if pipe.llm_cfg.configured else '未配置（分类建议留空，标 low）'}",
+        flush=True,
+    )
+    print(
+        f"[init] 抓取 {'浏览器上下文（复用已登录 profile）' if fetcher else '匿名 HTTP（拿不到正文，仅排查用）'}",
         flush=True,
     )
 
@@ -99,6 +115,8 @@ def cmd_serve(args) -> int:
         httpd.shutdown()
         worker.stop()
         worker.join(timeout=5)
+        if fetcher is not None:
+            fetcher.close()
         print(f"[shutdown] 本次处理 {worker.processed} 条；队列残留 {queue.stats()}", flush=True)
     return 0
 
@@ -132,6 +150,34 @@ def cmd_revive(args) -> int:
     queue = Queue(cfg.queue_db)
     n = queue.revive(args.note_ids or None)
     print(f"已重新排队 {n} 条。")
+    return 0
+
+
+def cmd_refetch(args) -> int:
+    """把「队列说完成了、落盘其实不完整」的作业重新排队。
+
+    为什么要这个命令：数据缺口有两种来源——请求失败（队列里看得见，failed/dead）
+    和请求成功但内容没落全（partial + 媒体为 0）。后者在统计里只表现为一个
+    partial 计数，没人知道具体是哪几篇、也不知道该补哪几篇。这个命令把
+    "缺什么"翻译成"重排哪几条"，跑完一轮队列就自愈了。
+
+    判据只有一个：store.is_done()。它是全项目对"这篇齐不齐"的唯一口径，
+    别再另写一套——口径一多，就会出现"报表说齐了、磁盘上空着"。
+    """
+    cfg = Config().ensure()
+    queue = Queue(cfg.queue_db)
+    ids = queue.done_ids()
+    need = [nid for nid in ids if not store.is_done(cfg.raw_dir, nid)]
+    if not need:
+        print(f"已完成 {len(ids)} 条，没有发现不完整的条目。")
+        return 0
+    n = queue.reopen(need)
+    print(f"扫描 {len(ids)} 条已完成作业，发现 {len(need)} 条不完整（媒体未落全/占位 meta）。")
+    print(f"已重新排队 {n} 条。接着跑： python3 -m service serve")
+    for nid in need[:10]:
+        print(f"  {nid}")
+    if len(need) > 10:
+        print(f"  …… 另有 {len(need) - 10} 条")
     return 0
 
 
@@ -316,7 +362,13 @@ def cmd_capture(args) -> int:
     from .browser import Capturer
 
     cfg = Config().ensure()
-    cap = Capturer(cfg, log=_log, max_rounds=args.max_rounds, idle_limit=args.idle)
+    cap = Capturer(
+        cfg,
+        log=_log,
+        max_rounds=args.max_rounds,
+        idle_limit=args.idle,
+        keep_open=args.keep_open,
+    )
     return cap.run()
 
 
@@ -342,6 +394,12 @@ def main(argv: list[str] | None = None) -> int:
         help="详情请求退避秒数，例如 --backoff 0 0 0 用于调试",
     )
     s.add_argument("-v", "--verbose", action="store_true", help="打印每个请求")
+    s.add_argument(
+        "--no-browser",
+        action="store_true",
+        help="不用浏览器上下文，改回匿名抓取（实测拿不到正文，只用于排查问题）",
+    )
+    s.add_argument("--headless", action="store_true", help="抓取用的浏览器不显示窗口")
     s.set_defaults(func=cmd_serve)
 
     d = sub.add_parser("doctor", help="环境自检")
@@ -359,6 +417,9 @@ def main(argv: list[str] | None = None) -> int:
     rv.add_argument("note_ids", nargs="*", help="指定 note_id；留空表示全部")
     rv.set_defaults(func=cmd_revive)
 
+    rf = sub.add_parser("refetch", help="把不完整的已完成条目重新排队（补媒体缺口）")
+    rf.set_defaults(func=cmd_refetch)
+
     rp = sub.add_parser("reparse", help="用存档 HTML 重新解析")
     rp.set_defaults(func=cmd_reparse)
 
@@ -372,6 +433,7 @@ def main(argv: list[str] | None = None) -> int:
     cp = sub.add_parser("capture", help="开浏览器扫码登录，自动采集赞过页（需先启动 serve）")
     cp.add_argument("--max-rounds", type=int, default=400, help="最多下滑多少轮")
     cp.add_argument("--idle", type=int, default=3, help="连续多少轮没有新条目算到底")
+    cp.add_argument("--keep-open", action="store_true", help="结束时保留浏览器窗口，便于人工核对")
     cp.set_defaults(func=cmd_capture)
 
     args = p.parse_args(argv)

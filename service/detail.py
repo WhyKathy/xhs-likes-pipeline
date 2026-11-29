@@ -25,6 +25,8 @@ _UA = (
 )
 
 _STATE_RE = re.compile(r"window\.__INITIAL_STATE__\s*=\s*(.+?)\s*</script>", re.S)
+# state 里会混进 `new Map([])` 这类 JS 字面量，不是合法 JSON
+_MAP_LIT = re.compile(r"new Map\(\s*(\[.*?\])?\s*\)", re.S)
 # 页面失败态：token 过期/笔记私密时服务端会渲染这段话
 _DEAD_MARKERS = (
     "当前笔记暂时无法浏览",
@@ -50,6 +52,30 @@ class DetailError(Exception):
         super().__init__(msg)
         self.retryable = retryable
         self.status = status
+
+
+class SiteRestricted(Exception):
+    """站点把页面转到了验证/登录页——整个会话被风控，不是单条笔记的问题。
+
+    必须和 DetailError 分开：单条失败可以重试或记 dead，但这类失败如果还继续
+    逐条请求，只会把登录态标记得更重。上层收到它要立刻停整个消费循环，把作业
+    放回队列（不消耗 attempts），冷却后再续。
+    """
+
+
+class NoteUnavailable(DetailError):
+    """这条笔记此刻打不开（token 过期 / 已删除 / 300031「当前笔记暂时无法浏览」）。
+
+    为什么单列一类：它长得像风控——同样是 302 到另一个页面——但处置完全相反。
+    笔记不可浏览只是这一条的事，记 invalid 等下次采集拿到新 token 再复活；
+    把它当风控会让一条过期 token 直接把整个会话停掉，128 条待抓跑不动。
+    实测判据：重定向到 `/404?source=/404/sec_xxx&error_code=300031
+    &error_msg=当前笔记暂时无法浏览`，页面标题里根本没有验证字样。
+    """
+
+    def __init__(self, msg: str, code: str = ""):
+        super().__init__(msg, retryable=False)
+        self.code = code
 
 
 def build_url(note_id: str, token: str, source: str = "pc_user") -> str:
@@ -90,12 +116,43 @@ def fetch_html(url: str, timeout: float = 20.0) -> str:
 # ---------------------------------------------------------------- 解析
 
 
+def _obj_to_pairs(m: re.Match) -> str:
+    """`new Map([["a",1],["b",2]])` → `{"a":1,"b":2}`。
+
+    只认「键是字符串字面量」的两元组，其余一律不动——赌错一处会把正常数据
+    改坏，而这里宁可解析失败给出明确报错，也不能悄悄产出错值。
+    """
+    args = (m.group(1) or "").strip()
+    if not args:
+        return "{}"
+
+    try:
+        pairs = json.loads(args)
+    except json.JSONDecodeError:
+        return m.group(0)  # 认不动就原样留着，让后面的 JSON 错误暴露出来
+
+    if not isinstance(pairs, list):
+        return m.group(0)
+    obj = {}
+    for item in pairs:
+        if not (isinstance(item, list) and len(item) == 2 and isinstance(item[0], str)):
+            return m.group(0)
+        obj[item[0]] = item[1]
+    return json.dumps(obj, ensure_ascii=False)
+
+
 def extract_state(html: str) -> dict:
     """从 HTML 里抠出 __INITIAL_STATE__。
 
-    两个坑（都来自参考实现的踩坑记录）：
+    三个坑（都实测踩过）：
       1. 序列化结果里有裸 `undefined`，不是合法 JSON
       2. 结尾可能带 `;` 或后续脚本，不能直接整体 parse
+      3. 会混进 `new Map([])` 这类 JS 字面量（2026-11-28 实测）
+
+    第 3 条最阴：`AiNoteDetailStore.noteDetailMap` 是空 `new Map([])`，它让整个
+    31KB 的 state 解析失败，而真正要的 `note.noteDetailMap` 就在同一段里、数据
+    完好。一个无关的空 Map 把整页数据毙掉，报错还指向 JSON 语法，完全看不出是
+    谁干的。所以容错必须覆盖它，不能只处理 undefined。
     """
     m = _STATE_RE.search(html or "")
     if not m:
@@ -114,6 +171,7 @@ def extract_state(html: str) -> dict:
     fixed = re.sub(r"\bundefined\b", "null", blob)
     fixed = re.sub(r"\bNaN\b", "null", fixed)
     fixed = re.sub(r"\bInfinity\b", "null", fixed)
+    fixed = _MAP_LIT.sub(_obj_to_pairs, fixed)
     # 单引号与无引号键：只在 JSON.parse 失败后再试，能过就不用（避免误伤含引号的正文）
     try:
         return json.loads(fixed)
