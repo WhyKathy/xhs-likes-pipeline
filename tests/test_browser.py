@@ -7,9 +7,15 @@
 
 from __future__ import annotations
 
+import base64
+import sys
 import unittest
+from pathlib import Path
+from unittest import mock
 
-from service.browser import classify_guard, harvest, source_url
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from service.browser import BrowserFetch, classify_guard, harvest, source_url  # noqa: E402
 
 IMG_ID = "65f0a1c2d3e4f5a6b7c8d9e0"
 
@@ -98,6 +104,36 @@ class TestClassifyGuard(unittest.TestCase):
     def test_normal_note_page_is_ok(self):
         u = source_url(IMG_ID, "TOK")
         self.assertEqual(classify_guard(u)[0], "ok")
+
+
+class TestFetchImage(unittest.TestCase):
+    def _fetcher(self, result: dict) -> BrowserFetch:
+        fetcher = BrowserFetch(Path("/tmp/nonexistent-profile"), lambda m: None)
+        page = mock.Mock()
+        page.evaluate.return_value = result
+        fetcher._ctx = mock.Mock()
+        fetcher._page = page
+        return fetcher
+
+    def test_decodes_base64_from_page_fetch(self):
+        raw = b"\xff\xd8\xff\xe0fakejpeg"
+        fetcher = self._fetcher({
+            "status": 200,
+            "ct": "image/jpeg",
+            "b64": base64.b64encode(raw).decode(),
+        })
+        data, ctype = fetcher.fetch_image("https://cdn.example/a")
+        self.assertEqual(data, raw)
+        self.assertEqual(ctype, "image/jpeg")
+        args = fetcher._page.evaluate.call_args.args
+        self.assertEqual(args[1], "https://cdn.example/a")
+        self.assertIn("fetch", args[0])
+
+    def test_non_200_raises(self):
+        fetcher = self._fetcher({"status": 403, "ct": "", "b64": ""})
+        with self.assertRaises(RuntimeError) as e:
+            fetcher.fetch_image("https://cdn.example/a")
+        self.assertIn("403", str(e.exception))
 
 
 if __name__ == "__main__":

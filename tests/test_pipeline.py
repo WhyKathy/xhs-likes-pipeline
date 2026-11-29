@@ -336,6 +336,37 @@ class TestTokenHelpers(unittest.TestCase):
         self.assertEqual(token_of("not a url"), "")
 
 
+class TestMediaChannel(unittest.TestCase):
+    def test_capability_tag_includes_media_channel(self):
+        cfg = Config(tmpdir()).ensure()
+        pipe = Pipeline(cfg, Queue(cfg.queue_db), enable_ocr=False, enable_llm=False)
+        self.assertIn("media=browser", pipe.capability_tag("browser"))
+        self.assertIn("media=direct", pipe.capability_tag("direct"))
+        self.assertIn("media=mixed", pipe.capability_tag("mixed"))
+        self.assertNotIn("media=", pipe.capability_tag(""))
+
+    def test_403_fallback_channel_recorded_in_meta(self):
+        def forbidden(url, dest_dir, index, timeout=30.0):
+            raise downloader.DownloadError("HTTP 403")
+
+        cfg = Config(tmpdir()).ensure()
+        q = Queue(cfg.queue_db)
+        pipe = Pipeline(
+            cfg, q, enable_ocr=False, enable_llm=False, log=lambda m: None,
+            media_fallback=lambda url: (b"\xff\xd8\xff\xe0browser", "image/jpeg"),
+        )
+        html = (FIX / "detail_image.html").read_text(encoding="utf-8")
+        with self.self_fetch(html), mock.patch.object(downloader, "download", side_effect=forbidden), \
+             mock.patch.object(downloader.time, "sleep"):
+            res = pipe.process(IMG_ID, url_for(IMG_ID), "xhr")
+        self.assertEqual(res["status"], "ok")
+        meta = store.read_meta(cfg.raw_dir, IMG_ID)
+        self.assertIn("media=browser", meta["pipeline_version"])
+
+    def self_fetch(self, html: str):
+        return mock.patch.object(detail, "fetch_html", return_value=html)
+
+
 class TestSessionStopNotice(unittest.TestCase):
     def test_notice_has_all_four_parts(self):
         text = session_stop_notice(17, {"queued": 8, "processing": 1}, 25.4, 25)

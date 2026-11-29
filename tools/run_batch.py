@@ -52,7 +52,10 @@ def main(argv: list[str] | None = None) -> int:
     cfg = Config().ensure()
     queue = Queue(cfg.queue_db)
     fetcher = BrowserFetch(cfg.data_dir / "browser-profile", log, headless=args.headless)
-    pipe = Pipeline(cfg, queue, enable_ocr=True, enable_llm=False, log=log, fetcher=fetcher)
+    pipe = Pipeline(
+        cfg, queue, enable_ocr=True, enable_llm=False, log=log,
+        fetcher=fetcher, media_fallback=fetcher.fetch_image,
+    )
     log(f"OCR  {'可用: ' + pipe.ocr_note if pipe.ocr_ok else '未启用/不可用: ' + pipe.ocr_note}")
 
     start = queue.stats()

@@ -70,6 +70,9 @@ def cmd_serve(args) -> int:
         enable_llm=not args.no_llm,
         log=_log,
         fetcher=fetcher,
+        # 同一个浏览器上下文兼顾图片 403 降级：页面里 fetch 的指纹与 cookie
+        # 都是登录态的，裸连接 403 时能接上，不必另起一套凭证处理。
+        media_fallback=fetcher.fetch_image if fetcher is not None else None,
     )
 
     print(

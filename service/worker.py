@@ -69,6 +69,7 @@ class Pipeline:
         enable_llm: bool = True,
         log: Callable[[str], None] | None = None,
         fetcher: Callable[[str], str] | None = None,
+        media_fallback=None,
     ):
         self.cfg = cfg
         self.queue = queue
@@ -80,6 +81,9 @@ class Pipeline:
         # 不在构造时绑定 detail.fetch_html：保持"每次调用现取"，否则测试里 patch
         # 模块函数会失效，而且会让"换抓取实现"变成必须重启进程。
         self.fetcher = fetcher
+        # 图片 403 时降级用的取字节函数（BrowserFetch.fetch_image）。默认 None：
+        # 没有浏览器上下文时退回原来的纯裸连接行为。
+        self.media_fallback = media_fallback
 
         self.ocr_ok, self.ocr_note = ocr.status() if enable_ocr else (False, "已禁用")
         self.llm_cfg = classifier.load_config(cfg.state_dir) if enable_llm else classifier.LLMConfig()
@@ -90,14 +94,19 @@ class Pipeline:
 
     # ------------------------------------------------------------ 快照
 
-    def capability_tag(self) -> str:
+    def capability_tag(self, media_channel: str = "") -> str:
         """写进 pipeline_version。目的是日后能回答"这批 meta 是在什么条件下生成的"。"""
         o = ocr.backend() if self.ocr_ok else "none"
         l = self.llm_cfg.model if self.llm_cfg.configured else "none"
         # 抓取方式要记：匿名与浏览器取到的正文完整性不同，日后比对数据时
         # 不看这一位就分不清"这批为什么没有正文"。
         f = "browser" if self.fetcher else "anon"
-        return f"{__version__};ocr={o};llm={l};fetch={f}"
+        tag = f"{__version__};ocr={o};llm={l};fetch={f}"
+        # 图片通道单独记：403 降级前后取图方式不同，日后归因 403 与防盗链
+        # 要看这一位。没有图片（视频笔记、取数失败）时不加这个段。
+        if media_channel:
+            tag += f";media={media_channel}"
+        return tag
 
     # ------------------------------------------------------------ 单篇
 
@@ -198,8 +207,14 @@ class Pipeline:
         ok_imgs: list[Path] = []
         partial_reasons: list[str] = []
 
+        media_channels: list[str] = []
         if p["images"]:
-            ok_list, bad_list = downloader.download_all(p["images"], store.images_dir(root, note_id))
+            ok_list, bad_list = downloader.download_all(
+                p["images"],
+                store.images_dir(root, note_id),
+                fallback=self.media_fallback,
+                channel_sink=media_channels,
+            )
             role = "cover" if p["note_type"] == "video" else "image"
             for idx, path, src in ok_list:
                 rel = path.relative_to(ndir).as_posix()
@@ -264,7 +279,15 @@ class Pipeline:
             comment_count = store.write_comments(root, note_id, comments)
 
         # ---- meta
-        meta = store.new_meta(note_id, source_url, capture_via, self.capability_tag())
+        used = set(media_channels)
+        media_channel = (
+            "browser" if used == {"browser"}
+            else "mixed" if used == {"direct", "browser"}
+            else "direct" if "direct" in used else ""
+        )
+        meta = store.new_meta(
+            note_id, source_url, capture_via, self.capability_tag(media_channel)
+        )
         meta.update(
             {
                 "title": p["title"],
