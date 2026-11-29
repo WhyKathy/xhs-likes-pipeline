@@ -691,7 +691,8 @@ class Capturer:
                 self.log(f"[capture] 页面当前可见笔记卡片 {cards} 个，已见过 {len(self.api_seen)} 个接口")
                 if cards <= 0:
                     self.log(
-                        "[capture] 赞过页没有卡片。多半是没真正登录，或 tab=likes 这个地址不对。"
+                        "[capture] 赞过页没有卡片。多半是没真正登录，或地址带了 tab=likes"
+                        "（正确参数是 tab=liked，写错会停在「笔记」标签）。"
                     )
                     self._summary()
                     if not self.keep_open:

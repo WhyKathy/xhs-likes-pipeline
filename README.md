@@ -32,7 +32,7 @@ python3 -m service serve
 Tampermonkey → 添加新脚本 → 粘贴 userscript/xhs-likes.user.js 全文 → 保存
 ```
 
-3. 打开小红书网页版「赞过」页（`/user/profile/xxx?tab=likes`），**自己往下滚**。脚本只旁听页面自己发出的请求，不主动发请求、不主动滚动。
+3. 打开小红书网页版「赞过」页（`/user/profile/xxx?tab=liked`），**自己往下滚**。注意是 `liked` 不是 `likes`——写错不会报错，会安静地停在「笔记」标签，采到的是你自己发的帖子。脚本只旁听页面自己发出的请求，不主动发请求、不主动滚动。
 
 右下角会出现一个小徽章：「新收 N · 待发 M · 已入库 K」。入库结果在 `data/raw/note_{id}/`。
 
