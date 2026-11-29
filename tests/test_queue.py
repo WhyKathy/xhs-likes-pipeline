@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import sqlite3
 import sys
+import time
 import unittest
 from pathlib import Path
 
@@ -127,6 +128,94 @@ class QueueOrderCase(unittest.TestCase):
         self.assertNotEqual(
             self._drain(6), [f"old{i}" for i in range(6)], "升级后存量仍按老顺序输出"
         )
+
+
+class TestProcessingReclaim(unittest.TestCase):
+    def setUp(self):
+        self.tmp = Path(tmpdir())
+        self.q = Queue(self.tmp / "queue.sqlite")
+
+    def _processing(self, note_id: str, age_s: float) -> None:
+        self.q.enqueue(note_id, url_for(1))
+        job = self.q.claim_next()
+        self.assertEqual(job["note_id"], note_id)
+        with sqlite3.connect(str(self.q.db_path)) as c:
+            c.execute(
+                "UPDATE jobs SET claimed_at=?, attempts=2 WHERE note_id=?",
+                (time.time() - age_s, note_id),
+            )
+
+    def test_reclaims_stale_processing_without_bumping_attempts(self):
+        self._processing("stale", 1800)
+        n = self.q.reclaim_stale(max_age_s=900)
+        self.assertEqual(n, 1)
+        row = self.q.get("stale")
+        self.assertEqual(row["status"], "queued")
+        self.assertEqual(row["attempts"], 2, "中断不是业务失败，attempts 不增")
+        self.assertEqual(row["claimed_at"], 0)
+        self.assertEqual(self.q.claim_next()["note_id"], "stale")
+
+    def test_keeps_fresh_processing(self):
+        self._processing("fresh", 60)
+        self.assertEqual(self.q.reclaim_stale(max_age_s=900), 0)
+        self.assertEqual(self.q.get("fresh")["status"], "processing")
+
+    def test_reclaims_legacy_zero_claimed_at(self):
+        self._processing("legacy", 0)
+        with sqlite3.connect(str(self.q.db_path)) as c:
+            c.execute("UPDATE jobs SET claimed_at=0 WHERE note_id='legacy'")
+        self.assertEqual(self.q.reclaim_stale(max_age_s=900), 1)
+        self.assertEqual(self.q.get("legacy")["status"], "queued")
+
+    def test_injectable_now(self):
+        self._processing("stale", 1800)
+        # 注入 now 让判据可复现：把 now 设为认领时刻，反而不到阈值
+        now = time.time() - 1200
+        self.assertEqual(self.q.reclaim_stale(max_age_s=900, now=now), 0)
+
+    def test_old_db_processing_is_reclaimed(self):
+        """升级前的 processing 残留：claimed_at=0，新进程启动该直接回收。"""
+        db = self.tmp / "old.sqlite"
+        conn = sqlite3.connect(str(db))
+        conn.execute(
+            """CREATE TABLE jobs (
+                note_id TEXT PRIMARY KEY, batch_id TEXT NOT NULL DEFAULT '',
+                source_url TEXT NOT NULL, capture_via TEXT NOT NULL DEFAULT 'xhr',
+                hint TEXT NOT NULL DEFAULT '{}', comments TEXT NOT NULL DEFAULT '[]',
+                status TEXT NOT NULL DEFAULT 'queued', attempts INTEGER NOT NULL DEFAULT 0,
+                last_error TEXT NOT NULL DEFAULT '',
+                shuffle_key REAL NOT NULL DEFAULT 0,
+                created_at TEXT NOT NULL, updated_at TEXT NOT NULL)"""
+        )
+        conn.execute(
+            "INSERT INTO jobs (note_id, source_url, status, attempts, created_at, updated_at)"
+            " VALUES ('oldstale', ?, 'processing', 3, '2026-11-20T10:00:00', '2026-11-20T10:00:00')",
+            (url_for(1),),
+        )
+        conn.commit()
+        conn.close()
+        q = Queue(db)
+        self.assertEqual(q.reclaim_stale(max_age_s=900), 1)
+        self.assertEqual(q.get("oldstale")["status"], "queued")
+        self.assertEqual(q.get("oldstale")["attempts"], 3)
+
+    def test_worker_reclaims_on_startup(self):
+        from service.worker import Pipeline, WorkerThread
+
+        self._processing("stale", 1800)
+        logs: list[str] = []
+        pipe = Pipeline(self._config(), self.q, log=logs.append)
+        w = WorkerThread(pipe, log=logs.append)
+        # 先设停机信号，run() 开头仍会执行一次回收，然后循环立即退出
+        w.stop()
+        w.run()
+        self.assertEqual(self.q.get("stale")["status"], "queued")
+        self.assertTrue(any("回收" in line for line in logs), logs)
+
+    def _config(self):
+        from service.config import Config
+
+        return Config(self.tmp).ensure()
 
 
 if __name__ == "__main__":
