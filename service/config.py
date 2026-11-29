@@ -22,6 +22,13 @@ class Config:
     def __init__(self, data_dir: Path | None = None):
         env = os.environ.get("PIPE_DATA_DIR")
         self.data_dir = Path(data_dir or env or Path.cwd() / "data").resolve()
+        # 只有「用进程默认数据目录」时才由我们托管 tempfile。显式传了目录的
+        # 调用方（测试、临时实例）自己决定临时目录在哪——否则每 new 一个
+        # Config 就把全局 tempfile.tempdir 改到自己的 data/tmp 下，
+        # 下一个测试 mkdtemp 就落在上一个测试的 tmp 里，层层嵌套：
+        # .test-tmp/tmpA/tmp/tmpB/tmp/tmpC/… 路径一路涨到千字符，
+        # 最后 sqlite 报 "unable to open database file"，看起来像代码坏了。
+        self._pin_tempdir = data_dir is None and not env
         self.raw_dir = self.data_dir / "raw"
         self.state_dir = self.data_dir / "state"
         self.queue_db = self.state_dir / "queue.sqlite"
@@ -36,9 +43,10 @@ class Config:
         # 探测不到可用目录时会退到**当前工作目录**建 8 字符随机名文件，
         # 于是项目根会莫名多出一堆垃圾——实测一次性出现过 83 个。
         # 把临时目录钉在 data/tmp，不给它回退到 cwd 的机会。
-        tmp = self.data_dir / "tmp"
-        tmp.mkdir(parents=True, exist_ok=True)
-        tempfile.tempdir = str(tmp)
+        if self._pin_tempdir:
+            tmp = self.data_dir / "tmp"
+            tmp.mkdir(parents=True, exist_ok=True)
+            tempfile.tempdir = str(tmp)
         return self
 
 

@@ -340,8 +340,14 @@ class Pipeline:
             self._soft_fails = 0
 
         if st == "rejected":
-            # 可恢复：链接里可能还没有 token，等脚本下次补
-            self.queue.requeue(note_id, res["reason"], attempts)
+            # 可恢复：链接里可能还没有 token，等脚本下次补。重投是幂等的
+            # （enqueue 遇到 dead 会按新链接复活），所以来回几次仍拿不到 token
+            # 就先记 dead 停下来——不设上限的话，一批无 token 的记录会在
+            # 只剩它们的时候把队列变成 CPU 空转，而这件事不会有任何报错。
+            if attempts >= 5:
+                self.queue.fail(note_id, res["reason"], attempts, dead=True)
+            else:
+                self.queue.requeue(note_id, res["reason"], attempts)
         elif st == "invalid":
             # 不可恢复（删除/私密/token 失效）。不自动重试，等人工 revive。
             self.queue.fail(note_id, res["reason"], attempts, dead=True)
