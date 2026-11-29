@@ -1,19 +1,15 @@
 # xhs-likes-pipeline
 
-把「赞过」从平台里一条越滚越长、却搜不动的列表，搬成自己硬盘上可检索、可归类、可沉淀的素材库。
+小红书网页版的「赞过」不能搜索，图片里的字搜不到，也导不出来。这个项目在本机跑一条流水线，把赞过的笔记抓成正文、原图和 OCR 文本，给每条素材附一个分类建议。最终分类由人填。
 
-你的赞过列表只会变长：搜不了、图片里的字搜不到、导不出，跟自己的笔记工具毫无关系。这个项目跑在你自己电脑上——执行一次，它把赞过的笔记连同正文、原图、OCR 文本一起抓下来，附一条分类建议，最后归不归档由你说了算。
+**v1.1.0 已发布。** 真实账号采集 806 条，全部 `ok`，0 条缺媒体。195 项测试在 ubuntu 和 macOS 上通过。仓库不含采集数据，登录态和素材都留在本机。
 
-> **v1.1.0 已发布** · 真实账号 806 条全量归档（全 `ok`，0 条缺媒体）· 195 项测试在 ubuntu + macOS 全绿
->
-> 仓库里只有代码和方法，**不存任何采集数据**。登录态、正文、图片、OCR 都只在你本机。
+它能做什么：
 
-它能帮你：
-
-- 把赞过列表一次搬到硬盘，不用装扩展、不用手动滚动
-- 给每条素材一条分类建议，采纳还是改名由你拍板
-- 采坏了能补、卡住了能查，不用重新抓一遍
-- 把登录态留在浏览器里，服务代码碰不到 cookie
+- `capture` 打开本机 Chrome，进赞过页自动下滑，从页面自己发出的响应里取 note_id 和 token
+- 服务串行取正文、下图、OCR，把建议写进 `system_suggest_*`
+- 素材落在 `data/raw/note_{id}/`，人工复核字段不会被系统覆盖
+- `doctor` / `stats` / `probe` / `refetch` 等命令用来查状态、补缺口
 
 ## 🚀 快速开始
 
@@ -23,7 +19,7 @@ python3 -m service serve           # 启动本地服务（另开一个终端跑�
 python3 -m service capture         # Chrome 自己弹出，登录、进赞过页、自动下滑
 ```
 
-第一次跑停在登录页时**扫一次码**。登录态存在 `data/browser-profile/`（Chrome 自己的 profile，已 gitignore），之后复用，不必再扫。采完关掉窗口即可，服务会继续抓正文、下图、OCR、出分类建议。结果在 `data/raw/note_{id}/`，中途停止不丢进度（队列在 `data/state/queue.sqlite`）。
+第一次运行会停在登录页，扫一次码。登录态存在 `data/browser-profile/`，之后复用。关掉浏览器窗口后服务继续处理队列。中途停止不会丢进度，队列在 `data/state/queue.sqlite`。结果在 `data/raw/note_{id}/`。
 
 ```bash
 python3 -m service capture --idle 5          # 连续 5 轮无新条目才算到底（默认 3）
@@ -31,7 +27,7 @@ python3 -m service capture --max-rounds 50   # 最多滑 50 轮（默认 400）
 python3 -m service capture --keep-open       # 结束后留窗口，便于人工核对
 ```
 
-跑起来长这样：
+`stats` 的输出：
 
 ```text
 $ python3 -m service stats
@@ -45,9 +41,9 @@ $ python3 -m service stats
 }
 ```
 
-地址是 `tab=liked` 不是 `tab=likes`。代码写死了正确参数，手动改地址栏时注意：写错不报错，会安静停在「笔记」标签，采到自己发的帖子。
+地址是 `tab=liked` 才是赞过页。写成 `tab=likes` 会停在「笔记」标签，采到自己发的帖子，且不报错。代码里写死了正确的地址，手动改地址栏时注意。
 
-可选增强（不装也能跑完整链路，只是没有 OCR 文本 / 分类建议留空）：
+可选增强，不装也能跑完整链路，只是没有 OCR 文本、分类建议留空：
 
 ```bash
 pip install -r requirements-ocr.txt     # 图片 OCR：macOS Vision 优先，PaddleOCR 兜底
@@ -56,21 +52,21 @@ export PIPE_LLM_BASE_URL=https://api.openai.com/v1
 export PIPE_LLM_MODEL=gpt-4o-mini
 ```
 
-## 🏷️ 分类是怎么给的
+## 🏷️ 分类
 
-系统给的是**建议**，不是结论。每条素材落盘时带一组 `system_suggest_*`，人工复核字段另放一处，系统永远不会覆盖你填的结果。
+系统建议和人工字段分开存。系统只写 `system_suggest_*`，不改 `human_final_category` 和 `review_status`。
 
-几条真实素材（标题节选，数据本身不进仓库）：
+真实素材举例（标题节选，素材本身不进仓库）：
 
-| 标题 | 系统建议 | 置信度 | 人做什么 |
+| 标题 | 系统建议 | 置信度 | 复核 |
 | --- | --- | --- | --- |
-| 大模型面试面经 | 大模型面经 | high | 直接采纳 |
-| 如何快速获得大量铜币和内功，打造材料等 | 逆水寒攻略 | high | 直接采纳 |
-| LLM Agent、RAG 开发方向实习机会！ | 大模型学习 | medium | 改名 / 归到「求职机会」 |
-| 文献汇报是怎么流行起来的风气啊 | 科研方法 | medium | 复核后采纳 |
-| 我男朋友的 20 个女朋友……😅 | 妆容教程 | medium | 标题看不出，标签是妆前妆后 / 换头术 |
+| 大模型面试面经 | 大模型面经 | high | 采纳 |
+| 如何快速获得大量铜币和内功，打造材料等 | 逆水寒攻略 | high | 采纳 |
+| LLM Agent、RAG 开发方向实习机会！ | 大模型学习 | medium | 改成「求职机会」 |
+| 文献汇报是怎么流行起来的风气啊 | 科研方法 | medium | 采纳 |
+| 我男朋友的 20 个女朋友……😅 | 妆容教程 | medium | 标题看不出，标签是妆前妆后 / 换头术，采纳 |
 
-`medium` 要看一眼，`high` 也不保证全对——抽检 30 篇里有 6 条需要改名，所以**人工复核是必经闸门**：没填分类和目标目录的素材，永远不会进入知识库。
+抽检 30 篇里有 6 条需要改名。只有复核后填了分类、且 `review_status` 改成 `confirmed` 的素材才会进知识库。
 
 一条素材的 `meta.json`（节选，URL 已脱敏）：
 
@@ -89,16 +85,16 @@ export PIPE_LLM_MODEL=gpt-4o-mini
 }
 ```
 
-两个正交状态字段，各管一段：
+`source_status` 记抓取结果，`review_status` 记人工结果，两者独立：
 
-| `source_status` | 抓取状态 | `review_status` | 人工状态 |
+| `source_status` | 含义 | `review_status` | 含义 |
 | --- | --- | --- | --- |
 | `pending` | 已入队未开始 | `pending` | 人还没看 |
-| `ok` | 正文 + 媒体全取到 | `confirmed` | 已确认分类（才进知识库） |
+| `ok` | 正文 + 媒体全取到 | `confirmed` | 人已确认分类 |
 | `partial` | 正文成功但媒体不全 | `skipped` | 判定无沉淀价值，永久排除 |
 | `invalid` | 笔记失效 / token 过期 | | |
 
-`migrate_targets` 是数组，一条素材可以同时沉淀到多个目录。复核目前直接改 `meta.json`（无管理界面，一期明确的范围外）。
+`migrate_targets` 是数组，一条素材可以同时沉淀到多个目录。复核目前直接改 `meta.json`，没有管理界面。
 
 ### 批量补分类
 
@@ -111,7 +107,7 @@ python3 tools/classify_run.py --limit 30   # 先跑 30 篇看效果
 python3 tools/classify_run.py              # 全量；已写过建议的默认跳过
 ```
 
-要配 LLM：设 `PIPE_LLM_BASE_URL` / `PIPE_LLM_API_KEY` / `PIPE_LLM_MODEL`，或在 `data/state/config.json` 写 `llm` 段；没配时直接报错退出，不写空建议。建议只写 `system_suggest_*`，人工字段一律不动。
+要配 LLM：设 `PIPE_LLM_BASE_URL` / `PIPE_LLM_API_KEY` / `PIPE_LLM_MODEL`，或在 `data/state/config.json` 写 `llm` 段。没配时脚本报错退出，不写空建议。建议只写 `system_suggest_*`，人工字段一律不动。
 
 没有 key 也能落库：自己逐篇判定写成 TSV（note_id / 分类 / 置信度），用 `tools/classify_apply_self.py` 灌入 `system_suggest_*`，来源标记为 `self`。抽检工具 `tools/classify_audit.py` 按固定 seed 抽 30 篇，判 `adopt` / `rename` / `unusable`，可用率阈值 60%。
 
@@ -131,38 +127,38 @@ python3 -m service probe URL # 匿名抓一条笔记，诊断卡在哪一步（�
 
 ## 🩺 出问题怎么查
 
-先跑 `python3 -m service doctor`，再按现象对号。
-
-**先探一条。** 某条采不到正文时，别急着怀疑整条链路。`probe` 按固定顺序给结论：
+先跑 `python3 -m service doctor`。某条采不到正文时，用 `probe` 单独抓它：
 
 ```bash
 python3 -m service probe 'https://www.xiaohongshu.com/explore/xxxxxxxx?xsec_token=xxxx'
 ```
 
+`probe` 按固定顺序给结论：
+
 | 结论 | 含义 | 下一步 |
 | --- | --- | --- |
 | `ok` | 匿名也拿到了正文 / 图片 / 互动数 | 问题在队列或节奏 |
-| `unavailable` | 删除 / 私密 / token 过期 | 换新鲜链接，不是环境问题 |
-| `login_required` | 匿名打不开——**正常结果**，正文本就由带登录态的浏览器取 | 不用处理，除非全部如此 |
+| `unavailable` | 删除 / 私密 / token 过期 | 换一条新鲜的链接，不是环境问题 |
+| `login_required` | 匿名打不开。这是正常结果，正文本来就由带登录态的浏览器取 | 不用处理，除非所有条目都这样 |
 | `no_state` / `parse_failed` | 没拿到内嵌状态 / 字段对不上 | 加 `--dump page.html`，改 `detail.parse_detail`，不用重抓 |
 
-链接必须是打开某篇笔记后的地址栏 URL（带 `xsec_token`）；APP 分享短链 `xhslink.com` 要先打开再复制。
+链接从打开某篇笔记后的地址栏复制，带 `xsec_token`。APP 分享短链 `xhslink.com` 不含 note_id，要先打开再复制。
 
-**三种缺口，三种处置：**
+三种缺口，处置不同：
 
 | 现象 | 队列状态 | 处置 |
 | --- | --- | --- |
-| 请求失败（网络 / 5xx） | `failed` | 自动重试；连续失败记 dead，`revive` 复活 |
+| 请求失败（网络 / 5xx） | `failed` | 自动重试；连续失败记 dead，用 `revive` 复活 |
 | 笔记不可浏览（token 过期 / 已删） | `dead`，meta 为 `invalid` | 不自动重试；下次采集拿到新 token 时自动复活 |
-| 请求成功但媒体没落全 | `done`，meta 为 `partial` | `refetch` 重排，再跑一轮 |
+| 请求成功但媒体没落全 | `done`，meta 为 `partial` | 用 `refetch` 重排，再跑一轮 |
 
-完成判据全项目只有一个：`store.is_done()`（正文齐 + `image_count == 媒体数`），报表与磁盘不会各说各话。
+完成判据全项目只有一个：`store.is_done()`，要求正文齐全且 `image_count == len(media)`。
 
-**图片整段 403** 是 CDN 侧分钟级瞬时封锁，与防盗链、请求头无关；裸连接遇 403 会直接切到浏览器上下文取图（TLS 指纹 / cookie / Referer 都是浏览器的），通道写进 `pipeline_version` 的 `media=direct|browser|mixed`。两通道都失败仍落 `partial`，用 `refetch` 补。
+**图片整段 403** 是 CDN 侧的瞬时封锁，窗口是分钟级的，与防盗链和请求头无关。裸连接遇 403 会切到浏览器上下文取图，TLS 指纹、cookie、Referer 都用浏览器的，实际通道写进 `pipeline_version` 的 `media=direct|browser|mixed`。两通道都失败仍落 `partial`，用 `refetch` 补。
 
-**「笔记暂时无法浏览」（`error_code=300031`）是单条失效，不是风控**——落地页 `/404?...verifyMsg=`。判据只看**路径**（`/verify`、`/captcha`），不看整条 URL；早期按 URL 匹配时，一条过期 token 就能让整轮停机。
+**「笔记暂时无法浏览」（`error_code=300031`）是单条失效**，落地页是 `/404?...verifyMsg=`。判据只看路径（`/verify`、`/captcha`），不看整条 URL。早期按 URL 匹配时，一条过期 token 就能让整轮停机。
 
-**风控**：连续跑几十分钟可能被转去验证页。三层防线——读不到正文就降速、连续 3 篇失败停机、识别验证页立刻放回队列且不消耗重试次数。恢复顺序是先冷却半小时，再用默认保守节奏 `python3 -m service serve` 接着跑；队列里的作业还在，不用重新采集。限速只降低概率，不能消除。
+**风控**：连续跑几十分钟可能被转去验证页。三层处理：读不到正文就降速 1.5 倍，连续 3 篇失败就停机，识别到验证页立刻把作业放回队列且不消耗重试次数。恢复时先冷却半小时，再跑 `python3 -m service serve` 接着处理队列，不用重新采集。限速只降低概率，不能消除风控。
 
 ```bash
 python3 -m unittest discover -s tests -t .   # 195 项，全离线，不需要登录
@@ -170,9 +166,7 @@ python3 -m unittest discover -s tests -t .   # 195 项，全离线，不需要�
 
 ## 🚫 它不做什么
 
-没有爬虫矩阵、没有定时任务、没有签名逆向——你跑一次，它停一次。
-
-- **不爬虫**：没有后台轮询、并发抓取。执行一次 `capture` 才动，滑到底就停。
+- **不爬虫**：没有定时任务、后台轮询、并发抓取。执行一次 `capture` 才动，滑到底就停。
 - **不复现签名**：不逆向 `x-s` / `x-t`，不调私有接口，不碰验证码。
 - **不把登录态交给服务代码**：cookie / `a1` / `web_session` 只在本机 Chrome profile 里，服务代码不读、不导出、不写日志。
 - **不替你做分类**：系统只给建议和置信度，分类权、迁移权、落库权都在人手上。
@@ -180,7 +174,7 @@ python3 -m unittest discover -s tests -t .   # 195 项，全离线，不需要�
 
 ## 🔒 数据边界
 
-仓库里只有代码与方法。以下内容由 `.gitignore` + pre-commit 钩子双层拦截，不会提交：
+仓库里只有代码与方法。以下内容由 `.gitignore` + pre-commit 钩子双层拦截：
 
 ```text
 data/            采集产物（正文、图片、OCR、meta、评论）与浏览器 profile
@@ -190,20 +184,20 @@ internal/        立项、PRD、流程规范、设计说明
 cookie / a1 / web_session 相关文件
 ```
 
-钩子要手动装一次（git 设计上钩子不随仓库分发）：
+钩子要手动装一次，git 钩子不随仓库分发：
 
 ```bash
 pip install pre-commit
 pre-commit install
 ```
 
-装了之后 `git add -f data/raw/xxx/meta.json` 也会被提交闸门拒绝。`data/` 下的 `meta.json` 含人工分类与迁移记录、`comments.md` 含他人 UGC——截图、贴代码、提 issue 时请自查，别带出去。
+装了之后 `git add -f data/raw/xxx/meta.json` 也会被提交闸门拒绝。`.gitignore` 只是默认不跟踪，`-f` 能绕过，而素材一旦 push 到公开仓库就没法收回。`data/` 下的 `meta.json` 含人工分类与迁移记录，`comments.md` 含他人 UGC，截图、贴代码、提 issue 时请自查。
 
 ## 💡 设计取舍
 
-采集端只做「捡 ID 和 token」一件事，不解析正文：前端改版最多影响一条挖掘规则，不会让整条流水线停摆。列表读页面**自己发出的**接口响应（不自己发请求、不造签名、不依赖 DOM 类名）；正文由同一个浏览器导航后从运行时 `__INITIAL_STATE__` 取。匿名 GET 与 Playwright 的 `context.request` 都拿不到正文（TLS 指纹不同、返回空壳），这是实测结论。
+采集端只捡 ID 和 token，不解析正文，这样前端改版最多影响一条挖掘规则。列表读页面自己发出的接口响应，不自己发请求、不造签名、不依赖 DOM 类名。正文由同一个浏览器导航后从运行时 `__INITIAL_STATE__` 取。匿名 GET 和 Playwright 的 `context.request` 都拿不到正文，前者返回空壳，后者 TLS 指纹不是 Chrome 的，会被 `ECONNRESET` 重置。
 
-节奏限的是**速率**不是间隔：速率 = 1/(延时 + 处理时间)，处理变快时固定间隔会被吞掉。两条通道分开限速：
+节奏限的是速率，不是间隔。速率 = 1/(延时 + 处理时间)，处理变快时固定间隔会被吞掉。两条通道分开限速：
 
 | 通道 | 默认 | 环境变量 |
 | --- | --- | --- |
@@ -212,7 +206,7 @@ pre-commit install
 | 长停顿 | 每 18 篇歇 20–60s | `XHS_PAUSE_EVERY` / `XHS_PAUSE_MIN` / `XHS_PAUSE_MAX` |
 | 单次会话 | 25 分钟 | `XHS_SESSION_MINUTES`（0 = 不限） |
 
-消费顺序按入队时掷的随机键（`shuffle_key`），不按时间：入库顺序等于点赞时间线逆序，逐条访问等于把自己的点赞史念一遍，这是与速率无关的形态特征。随机键定一次，顺序打散但每条必然推进。
+消费顺序按入队时掷的随机键 `shuffle_key`，不按时间。入库顺序等于点赞时间线逆序，逐条访问等于把自己的点赞史念一遍。随机键定一次，顺序打散但每条都会推进。用 `ORDER BY RANDOM()` 每次重抽，会让某些作业一直排在队头。
 
 ## 📚 参考实现
 
@@ -223,7 +217,7 @@ pre-commit install
 | [JoeanAmier/XHS-Downloader](https://github.com/JoeanAmier/XHS-Downloader) | 详情页解析路线的交叉验证；请求间隔与重试策略 |
 | [chubbyguan/chubbyskills](https://github.com/chubbyguan/chubbyskills) | 二期：多平台内容入知识库的组织方式 |
 
-前两个项目是 MIT，本项目借鉴技术路径并重写实现；XHS-Downloader 是 GPL-3.0，**只做行为层面的交叉验证，未复制代码**——把 GPL 代码并进 MIT 项目会让整个仓库连带受 GPL 约束。另有一些项目走复现 `x-s` 签名路线，本项目不采用：要跟着前端 JS 一起改，维护成本远高于收益，也越过合规红线。
+前两个项目是 MIT，本项目借鉴技术路径并重写实现。XHS-Downloader 是 GPL-3.0，只做了行为层面的交叉验证，未复制代码；把 GPL 代码并进 MIT 项目会让整个仓库连带受 GPL 约束。另有一些项目走复现 `x-s` 签名的路线，本项目不采用：要跟着前端 JS 一起改，维护成本高于收益，也越过合规红线。
 
 ## 🗺️ 版本路线
 
@@ -246,7 +240,7 @@ pre-commit install
 
 ## 风险声明
 
-平台前端与接口会不定期变更，响应结构与页面结构属于预期维护项。本项目依靠你自己浏览器里已有的登录态工作，不逆向私有接口，尽可能降低账号风险，但**无法完全规避平台风控**。使用即表示你理解并自行承担该风险；请勿用于批量采集、商业抓取或任何违反平台条款的用途。
+平台前端与接口会不定期变更，响应结构与页面结构属于预期维护项。本项目依靠你自己浏览器里已有的登录态工作，不逆向私有接口，尽可能降低账号风险，但无法完全规避平台风控。使用即表示你理解并自行承担该风险；请勿用于批量采集、商业抓取或任何违反平台条款的用途。
 
 ## License
 
