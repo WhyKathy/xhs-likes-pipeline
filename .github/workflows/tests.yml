@@ -1,0 +1,42 @@
+name: 离线测试
+
+# 只跑离线测试：不登录、不请求真实站点、不碰 data/。任何人提 PR 都能在
+# 没有浏览器和账号的环境里得到信号——「135 项全绿」不再只是本机结论（#7）。
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  unittest:
+    name: Python 3.12 / ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: 安装依赖
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      # Vision 只在 macOS 可用，Ubuntu 上不装：OCR 不可用是受支持的降级
+      # 状态（pipeline_version 记 ocr=none），测试必须在该状态下也能通过。
+      - name: 安装 macOS OCR 后端
+        if: runner.os == 'macOS'
+        run: pip install ocrmac
+
+      - name: 跑离线测试
+        run: python -m unittest discover -s tests -t .
