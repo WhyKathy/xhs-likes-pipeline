@@ -5,9 +5,10 @@
 
 ## [Unreleased]
 
-下一个版本 v1.1.0 的范围见[里程碑](https://github.com/WhyKathy/xhs-likes-pipeline/milestone/2)：
-OCR 质量测量（AC-7）、分类建议抽检（AC-8）、图片走浏览器通道、`processing` 残留自动回收、临时脚本归位、CI。
-AC-7 的 20 张标注集需人工补入；AC-8 已完成（30 篇判定，可用率 80%）。
+## [1.1.0] - 2026-11-29
+
+范围见[里程碑](https://github.com/WhyKathy/xhs-likes-pipeline/milestone/2)。
+AC-8 已测量：30 篇判定，可用率 80%。AC-7 已测量：20 张均值 3.16%，单张最大值 12.5%，见「已知限制」。
 
 ### 变更
 
@@ -19,7 +20,7 @@ AC-7 的 20 张标注集需人工补入；AC-8 已完成（30 篇判定，可用
 - **`processing` 残留自动回收**：认领时记 `claimed_at`，新进程启动把超时作业（默认 15 分钟）放回队列，attempts 不增；老库自动加列，`kill -9` 后不必手工 `requeue`。
 - **会话到点给出续跑信息**：输出本轮完成数、队列剩余数、冷却建议和可复制命令，不再只报「到点了」。
 - **节奏判据能判红**：`pacing` 补 12 项单测，AC-18 从看运行日志变成能自动判定。判红暴露并修掉两处实现缺陷：jitter 向前抖会突破 60s 窗口上限、会话截止在睡眠前检查导致越线仍放行。
-- **离线测试进 CI**：GitHub Actions 在 ubuntu + macOS 的 Python 3.12 上跑全量；macOS 装 `ocrmac`，ubuntu 不装以验证降级。测试数从 135 增至 185。
+- **离线测试进 CI**：GitHub Actions 在 ubuntu + macOS 的 Python 3.12 上跑全量；macOS 装 `ocrmac`，ubuntu 不装以验证降级。测试数从 135 增至 195。
 - **批量脚本随仓库分发**：`run_batch.py` / `backfill_ocr.py` 从被 gitignore 的 `data/` 移入 `tools/`，带 `--help` 与参数说明；新 clone 直接可用。
 - **tempfile 残留根因修复**：测试临时目录显式钉在 `.test-tmp`，`Config` 与 `tests` 职责边界写清，删除 `.gitignore` 的 `/????????` 兜底。
 - **分类建议可以补跑了**：`tools/classify_run.py` 给已落盘素材批量补 LLM 分类建议，只写 `system_suggest_*`、不碰人工复核字段；没配 key 时报错退出，不写空建议。抽检工具加 `--include-pending`，建议在人工复核前也能先测准确率。
@@ -30,6 +31,10 @@ AC-7 的 20 张标注集需人工补入；AC-8 已完成（30 篇判定，可用
 
 - **油猴脚本通道**（`userscript/xhs-likes.user.js` 与 `tests/userscript.test.mjs`，共 1480 行、30 项测试）：`capture` 命令用 Playwright 驱动本机 Chrome，做的是同一件事——扫码一次、自动进赞过页、自动下滑、读页面自己发出的响应挖 `(note_id, xsec_token)`，且不必装扩展、不必手动开页。两套采集器意味着两份文档、两套测试、两种故障模式，只留一条。
 - **升级注意**：之前只装油猴、没装 Playwright 的用户，升级后需 `pip install -r requirements.txt` 才能采集（不需要 `playwright install`，代码调用本机已装的 Chrome）。`data/raw/` 下已采素材不受影响；脚本侧的 `processed` / `pending` 缓存可直接丢弃——服务端以 `raw/note_{id}/` 与队列为准。
+
+### 已知限制
+
+- AC-7：20 张 normal 标注集 CER 均值 3.16%（达标），单张最大值 12.5%（超限）。核对原图确认是 OCR 真错，不是标注失真，未改标注也未放宽阈值，#2 保持 open。
 
 ## [1.0.0] - 2026-11-29
 

@@ -4,7 +4,7 @@
 
 小红书网页版「赞过」是一份只会增长的列表：不能全文检索、图片里的文字搜不到、不能导出、跟本地知识库完全隔离。这个项目在**本地**搭一条流水线，把赞过的笔记抓成原始素材（正文 / 原图 / OCR 文本），给一条 AI 分类建议，剩下的判断权全部留给人。
 
-**状态：v1.0.0 已发布。** 采集链路（启动浏览器 → 扫码一次 → 自动进赞过页下滑 → 读响应挖 token → 详情解析 → 媒体下载 → OCR → 分类建议 → 落盘 → 人工复核）已完整实现，并在真实账号上跑完 **806 条**（全量 `ok`，0 条缺媒体）。185 个 Python 测试离线全绿。说明页见 [项目主页](https://whykathy.github.io/xhs-likes-pipeline/)。
+**状态：v1.1.0 已发布。** 采集链路（启动浏览器 → 扫码一次 → 自动进赞过页下滑 → 读响应挖 token → 详情解析 → 媒体下载 → OCR → 分类建议 → 落盘 → 人工复核）已完整实现，并在真实账号上跑完 **806 条**（全量 `ok`，0 条缺媒体）。195 个 Python 测试离线全绿。说明页见 [项目主页](https://whykathy.github.io/xhs-likes-pipeline/)。
 
 ## 文档导航
 
@@ -100,7 +100,7 @@ python3 -m service probe 'https://www.xiaohongshu.com/explore/xxxxxxxx?xsec_toke
 跑测试：
 
 ```bash
-python3 -m unittest discover -s tests -t .   # 185 个，全离线，不需要登录
+python3 -m unittest discover -s tests -t .   # 195 个，全离线，不需要登录
 ```
 
 ---
@@ -433,7 +433,7 @@ pre-commit install
 | 版本 | 内容 | 状态 |
 | --- | --- | --- |
 | v1.0.0 | 一期交付：自动采集 → 详情解析 → 媒体下载 → OCR → 分类建议 → 人工闸门。真实账号 806 条全量归档 | 已发布（2026-11-29） |
-| v1.1.0 | 补强：AC-7 的 OCR 质量测量、图片走浏览器通道、`processing` 残留自动回收、临时脚本归位、CI | [进行中](https://github.com/WhyKathy/xhs-likes-pipeline/milestone/2) |
+| v1.1.0 | 补强：OCR 质量测量、分类建议抽检与补跑、图片走浏览器通道、`processing` 残留自动回收、临时脚本归位、CI | 已发布（2026-11-29） |
 | v2.0.0 | 二期：汇总入库（多目标映射 + 每目录索引 + 增量冲突），可选视频 ASR | [未开始](https://github.com/WhyKathy/xhs-likes-pipeline/milestone/3) |
 
 ## License
