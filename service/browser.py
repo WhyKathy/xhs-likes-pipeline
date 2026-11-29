@@ -504,6 +504,38 @@ class BrowserFetch:
 
         pacing.DOC.tick()
 
+    def fetch_image(self, url: str) -> tuple[bytes, str]:
+        """在已登录页面里取图片字节，给下载器的 403 降级通道用。
+
+        刻意用 page.evaluate 里的 fetch，而不是 context.request：后者的 TLS
+        指纹不是 Chrome 的，实测会被 ECONNRESET 直接重置（见 __call__ 注
+        释）。页面内 fetch 的指纹、cookie 与 Referer 都是浏览器自身的，
+        既能在 CDN 开始校验来源时通过，也不会把凭证复制到服务代码里。
+
+        返回 (bytes, content_type)；HTTP 非 200 抛异常，由调用方记原因。
+        """
+        import base64
+
+        if self._ctx is None:
+            self.open()
+        result = self._page.evaluate(
+            """async (u) => {
+                const r = await fetch(u, {credentials: 'include'});
+                const ct = r.headers.get('content-type') || '';
+                if (!r.ok) return {status: r.status, ct, b64: ''};
+                const bytes = new Uint8Array(await r.arrayBuffer());
+                let s = '';
+                for (let i = 0; i < bytes.length; i += 0x8000) {
+                    s += String.fromCharCode.apply(null, bytes.subarray(i, i + 0x8000));
+                }
+                return {status: r.status, ct, b64: btoa(s)};
+            }""",
+            url,
+        )
+        if result.get("status") != 200:
+            raise RuntimeError(f"浏览器取图 HTTP {result.get('status')}")
+        return base64.b64decode(result.get("b64") or ""), result.get("ct") or ""
+
     def close(self) -> None:
         for obj in (self._ctx, self._pw):
             try:
