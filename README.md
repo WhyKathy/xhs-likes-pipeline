@@ -4,7 +4,18 @@
 
 小红书网页版「赞过」是一份只会增长的列表：不能全文检索、图片里的文字搜不到、不能导出、跟本地知识库完全隔离。这个项目在**本地**搭一条流水线，把赞过的笔记抓成原始素材（正文 / 原图 / OCR 文本），给一条 AI 分类建议，剩下的判断权全部留给人。
 
-**状态：一期已可运行。** 采集链路（脚本旁听 → 详情解析 → 媒体下载 → OCR → 分类建议 → 落盘 → 人工复核字段）已完整实现，90 个 Python 测试 + 24 个脚本测试离线全绿。设计文档见 [prd.md](./prd.md)，说明页见 [项目主页](https://whykathy.github.io/xhs-likes-pipeline/)。
+**状态：v1.0.0 已发布。** 采集链路（脚本旁听 → 详情解析 → 媒体下载 → OCR → 分类建议 → 落盘 → 人工复核字段）已完整实现，并在真实账号上跑完 **806 条**（全量 `ok`，0 条缺媒体）。135 个 Python 测试 + 30 个脚本测试离线全绿。设计文档见 [prd.md](./prd.md)，流程规范见 [docs/流程规范.md](./docs/流程规范.md)，说明页见 [项目主页](https://whykathy.github.io/xhs-likes-pipeline/)。
+
+## 文档导航
+
+| 想知道 | 看 |
+| --- | --- |
+| 为什么做这个、做到什么算完、什么情况停手 | [project-outline.md](./project-outline.md) |
+| 做成什么样：需求、数据契约、验收标准（AC） | [prd.md](./prd.md) |
+| 怎么改、怎么发：分支、提交、PR、Release 规则 | [docs/流程规范.md](./docs/流程规范.md) |
+| 怎么把环境跑起来、提交前检查什么 | [CONTRIBUTING.md](./CONTRIBUTING.md) |
+| 这个版本改了什么、升上去要注意什么 | [CHANGELOG.md](./CHANGELOG.md) |
+| 下一步做什么 | [Issues](https://github.com/WhyKathy/xhs-likes-pipeline/issues) 与[里程碑](https://github.com/WhyKathy/xhs-likes-pipeline/milestones) |
 
 ## 快速开始
 
@@ -39,9 +50,23 @@ python3 -m service doctor    # 环境自检：写权限、OCR、LLM、端口、�
 python3 -m service stats     # 队列统计
 python3 -m service dead      # 列出失效条目（笔记被删/私密）
 python3 -m service revive    # 重新排队失效条目
+python3 -m service refetch   # 重新排队「已完成但媒体没落全」的条目（补缺口，见下）
 python3 -m service reparse   # 改了解析规则后，用存档 HTML 就地回填，不重新请求站点
 python3 -m service probe URL # 匿名抓一条笔记，诊断卡在哪一步（不写数据，见下）
 ```
+
+### 数据缺口怎么补
+
+三种缺口，三种处置，别混：
+
+| 现象 | 队列里长什么样 | 处置 |
+| --- | --- | --- |
+| 请求失败（网络、5xx） | `failed` | 自动重试；连续失败记 dead，`revive` 复活 |
+| 笔记不可浏览（token 过期/已删） | `dead`，meta 是 `invalid` | 不自动重试。下次采集拿到新 token 时 `enqueue` 会自己复活 |
+| 请求成功但媒体没落全 | `done`，meta 是 `partial`，`image_count > 媒体数` | `python3 -m service refetch` 重排，再跑一轮 |
+
+`refetch` 的判据只有一个：`store.is_done()`。它是全项目对「这篇齐不齐」的唯一口径——
+口径一多，就会出现「报表说齐了、磁盘上空着」。
 
 ### 先探一条，再装脚本
 
@@ -65,7 +90,7 @@ python3 -m service probe 'https://www.xiaohongshu.com/explore/xxxxxxxx?xsec_toke
 
 ```bash
 python3 -m unittest discover -s tests -t .   # 106 个，全离线，不需要登录
-node tests/userscript.test.mjs               # 24 个，用 vm 模拟页面环境
+node tests/userscript.test.mjs               # 30 个，用 vm 模拟页面环境
 ```
 
 ---
@@ -173,7 +198,7 @@ node tests/userscript.test.mjs               # 24 个，用 vm 模拟页面环�
 xhs-likes-pipeline/
 ├─ userscript/xhs-likes.user.js   # 油猴脚本：旁听 + 挖掘 + 投递（单文件，无构建）
 ├─ service/                       # 本地服务：纯标准库，无第三方依赖
-│  ├─ cli.py                      #   serve / doctor / stats / dead / revive / reparse
+│  ├─ cli.py                      #   serve / doctor / stats / dead / revive / refetch / reparse
 │  ├─ httpapi.py                  #   /ping /v1/ingest /v1/jobs /v1/comments /v1/revive
 │  ├─ queue.py                    #   SQLite 持久队列，claim_next 用 BEGIN IMMEDIATE
 │  ├─ worker.py                   #   单消费者（串行度恒为 1），编排下面五个
@@ -186,13 +211,24 @@ xhs-likes-pipeline/
 │  └─ store.py                    #   目录契约 + meta 原子写 + 字段校验
 ├─ tests/
 │  ├─ fixtures/                   #   两份模拟详情页 HTML（图文 / 视频）
-│  ├─ test_detail.py              #   解析层：字段归一、id 校验、坏 JSON
-│  ├─ test_store.py               #   契约层：路径校验、原子写、人工字段保留
+│  ├─ test_detail.py              #   解析层：字段归一、id 校验、坏 JSON、new Map 容错
+│  ├─ test_store.py               #   契约层：路径校验、原子写、人工字段保留、完成判据
+│  ├─ test_queue.py               #   队列层：顺序打散、回队重掷、复活、老库升级
+│  ├─ test_browser.py             #   取数层：验证页与「单条失效」的分流判据
 │  ├─ test_pipeline.py            #   全链路（fixture 驱动，不联网）
 │  ├─ test_api.py                 #   接口层：真起服务，测鉴权与幂等
+│  ├─ test_probe.py               #   探针：五选一结论的判定
 │  └─ userscript.test.mjs         #   脚本层：vm 里跑，测挖掘与投递
+├─ .github/                       # Issue / PR 模板（固定四段结构与 AC 对照）
+├─ docs/
+│  ├─ 流程规范.md                 #   七阶段 + 出口条件 + 分支/PR/发布规则
+│  ├─ 产品开发全流程.md           #   方法论：为什么这么分阶段
+│  └─ index.html                  #   项目主页
 ├─ data/                          # 采集产物（gitignore）
-└─ prd.md                         # 设计文档
+├─ project-outline.md             # 立项：痛点、成功标准、放弃标准、范围红线
+├─ prd.md                         # 需求与契约（唯一需求源）
+├─ CHANGELOG.md                   # 每个版本改了什么
+└─ CONTRIBUTING.md                # 参与开发：环境、测试、提交前检查
 ```
 
 服务端**没有任何第三方依赖**，这是刻意的：这个项目最容易失败的地方在环境配置，不在代码。一个「装不上 paddle 就跑不起来」的采集工具，实际上等于跑不起来。OCR 缺依赖时只降级，`pipeline_version` 记 `ocr=none`，不把每条素材都打成 `partial`。
@@ -212,6 +248,19 @@ xhs-likes-pipeline/
 
 **许可注意**：Social-favboard 与 xiaohongshu-importer 均为 MIT，本项目借鉴其技术路径并重写实现；**XHS-Downloader 是 GPL-3.0，只做了行为层面的交叉验证，未复制任何代码**——把 GPL 代码并进 MIT 项目会让整个仓库连带受 GPL 约束。
 
+## 出问题怎么查
+
+先跑 `python3 -m service doctor`，它会告诉你环境缺哪一块。再按现象对号入座：
+
+| 现象 | 看哪一节 |
+| --- | --- |
+| 徽章不动、一条也采不到 | [先探一条，再装脚本](#先探一条再装脚本) |
+| 采完了但某几条缺图 / 媒体数对不上 | [数据缺口怎么补](#数据缺口怎么补) |
+| 跑着跑着被要求拖动滑块 / 页面打不开 | [跑着跑着被要求验证怎么办](#跑着跑着被要求验证怎么办) |
+| 图片全 403，或整篇只剩正文 | [图片整段 403 与「笔记暂时无法浏览」的区别](#图片整段-403-与笔记暂时无法浏览的区别) |
+| 队列一直显示 `processing`、进程已死 | `python3 -m service stats` 确认后 `revive`；根因见 v1.1 里程碑 |
+| 测试成片报错、`git commit` 失败 | [CONTRIBUTING「环境坑」](./CONTRIBUTING.md) |
+
 ## 已知限制
 
 这些是当前实现的真实边界，不是待办清单：
@@ -219,7 +268,7 @@ xhs-likes-pipeline/
 | 限制 | 说明 |
 | --- | --- |
 | 评论只能被动拿到 | 详情页 HTML 里没有评论，它是独立分页接口。一期不主动去要（要模拟滚动+翻页，风控暴露与收益不成比例）。你自己滑到评论区时，旁听会把请求捡下来。**字段映射是尽力而为，没在真实响应上验证过**——所以它缺了不会影响 `source_status`，也不会阻塞任何流程 |
-| 图片下载未设 Referer | 两个参考实现都没设，说明 CDN 不校验来源。如果哪天开始校验，特征是「正文成功、图片全 403」，worker 会落到 `partial` |
+| 图片下载未设 Referer | 两个参考实现都没设，说明 CDN 不校验来源。实测补了 Referer、换 https、换 UA 都不改变结果——403 与请求头无关，见下面「图片整段 403」 |
 | 无管理界面 | 人工复核直接改 `meta.json`。这是一期明确的范围外，不是遗漏 |
 | OCR 需要自备环境 | PaddleOCR 在 Apple Silicon 上的安装有坑，先看官方文档。不装不影响采集 |
 | 一个浏览器窗口 | 旁听靠页面自身请求触发，多开标签页会各投各的，靠服务端幂等收敛，不会重复落盘 |
@@ -292,6 +341,35 @@ python3 -m service serve
 
 如果冷却后打开小红书仍要求验证，说明登录态本身被标记了：手动在那个 Chrome 窗口里过一次验证，profile 会带着新状态继续用。
 
+### 图片整段 403 与「笔记暂时无法浏览」的区别
+
+两种情况都表现为「正文拿到了、图没了」，处置完全相反，先分清。
+
+**图片整段 403（CDN 侧瞬时封锁）。** 实测一次：12 分钟内 47 个图片请求 100% 403，跨 35 条笔记，视频封面也不例外。随后同一批 URL 在独立进程里裸请求就 200。为了排除请求头因素，逐个试过：
+
+| 试法 | 结果 |
+| --- | --- |
+| 裸 urllib / 加 Chrome UA / 加 Referer / 改 https | 全部 200 |
+| 浏览器开着但不导航 | 200 |
+| 页面正在加载首页、自己刷一堆图 | 200 |
+| 取浏览器**刚加载过**的 URL 立刻再拉一次 | 200 |
+
+所以它不是防盗链、不是请求头、不是「同一 URL 重复取用」，也不是页面自己把配额吃掉了。
+结论只能落到「这个客户端在一段时间里被 CDN 挡了」，且窗口是分钟级的、会自己恢复。
+**遇到时不要改下载器**——先拿一条 URL 在干净进程里试一次：200 就说明窗口已过，继续跑就行。
+
+代价是这段时间采的笔记会落成 `partial` + 0 媒体。它们会自己回来：
+`is_done` 判 `image_count > 媒体数` 为未完成，`python3 -m service refetch` 重排，再跑一轮即可。
+本项目实测 35 条（8 图文 + 27 视频）就是这样补回来的，最终 806 条全 `ok`、0 条缺媒体。
+
+**笔记暂时无法浏览（`error_code=300031`）。** 详情页会被转到
+`/404?source=/404/sec_xxx&error_code=300031&error_msg=当前笔记暂时无法浏览`。
+这是**单条**的事（token 过期/已删除），不是风控。判据里有一个坑：这个 404 落地页的
+查询串带 `verifyMsg=`，早期版本用「URL 里有没有 verify」判风控，于是把每一条过期 token
+都当成「站点要求验证」，队列第一条就停掉整轮——128 条待抓再也推不动。
+现在按**路径**判（`/verify`、`/captcha`、`/website-login`），并单独抛 `NoteUnavailable`
+记 `invalid`，等下次采集拿到新 token 由 `enqueue` 复活。
+
 ## 隐私
 
 仓库里只有代码。以下内容由 `.gitignore` + `.githooks/pre-commit` 双层拦截，绝不提交：
@@ -317,19 +395,15 @@ git config core.hooksPath .githooks
 
 平台前端与接口会不定期变更，脚本的页面选择器属于预期维护项。本项目依靠你自己的浏览器会话工作，不逆向私有接口，尽可能降低账号风险，但**无法完全规避平台风控**。使用即表示你理解并自行承担该风险；请勿用于批量采集、商业抓取或任何违反平台条款的用途。
 
-## 路线图
+## 版本路线
 
-| 阶段 | 内容 | 状态 |
+路线图只到里程碑粒度，具体待办在 [Issues](https://github.com/WhyKathy/xhs-likes-pipeline/issues)。想加东西先改 [prd.md](./prd.md)，再开 Issue（见[流程规范 §3](./docs/流程规范.md)）。
+
+| 版本 | 内容 | 状态 |
 | --- | --- | --- |
-| M0 | spike：图片直链是否只需 `Referer`；详情页是否匿名可取 | 已由两个开源实现交叉确认 |
-| M0' | 在真实账号上验证一次：旁听能挖到 token 对 | **待你验证**（唯一需要真环境的一步；`probe` 可先用单条链接验掉一半） |
-| M1 | 骨架：目录契约、幂等 ingest、SQLite 持久队列、worker | 完成 |
-| M2 | userscript：旁听注入 + 通用挖掘 + 垃圾过滤 + 积压重发 | 完成 |
-| M3 | 详情解析 + 媒体下载 + OCR + LLM 分类建议 | 完成（OCR/LLM 需自备环境） |
-| M4 | 人工复核辅助 + 验收 | 部分：字段与状态机已就绪，`/v1/dead`、`revive`、`reparse` 可用；无管理界面（一期不做） |
-| M5 | 汇总入库：不可变卡片 + 每目录索引（G-C） | 未开始（二期） |
-
-M0' 为什么还留着：F1（详情页 HTML 含 `__INITIAL_STATE__`，带 token 匿名可取）和 F2（卡片 href 无 token、token 只在接口响应里）都是**别人的实测结论**，我用 fixture 把解析逻辑写完了，但没在你账号上跑过一次真实采集。它拆成两个可独立验的问题：**单条链接能不能匿名取**（`service probe` 就能答，不需要装任何东西），以及**旁听能不能挖到 token 对**（必须装脚本、打开赞过页）。
+| v1.0.0 | 一期交付：旁听采集 → 详情解析 → 媒体下载 → OCR → 分类建议 → 人工闸门。真实账号 806 条全量归档 | 已发布（2026-11-29） |
+| v1.1.0 | 补强：AC-7 的 OCR 质量测量、图片走浏览器通道、`processing` 残留自动回收、临时脚本归位、CI | [进行中](https://github.com/WhyKathy/xhs-likes-pipeline/milestone/2) |
+| v2.0.0 | 二期：汇总入库（多目标映射 + 每目录索引 + 增量冲突），可选视频 ASR | [未开始](https://github.com/WhyKathy/xhs-likes-pipeline/milestone/3) |
 
 ## License
 
