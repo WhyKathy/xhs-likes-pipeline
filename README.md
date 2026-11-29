@@ -4,7 +4,7 @@
 
 小红书网页版「赞过」是一份只会增长的列表：不能全文检索、图片里的文字搜不到、不能导出、跟本地知识库完全隔离。这个项目在**本地**搭一条流水线，把赞过的笔记抓成原始素材（正文 / 原图 / OCR 文本），给一条 AI 分类建议，剩下的判断权全部留给人。
 
-**状态：v1.0.0 已发布。** 采集链路（脚本旁听 → 详情解析 → 媒体下载 → OCR → 分类建议 → 落盘 → 人工复核字段）已完整实现，并在真实账号上跑完 **806 条**（全量 `ok`，0 条缺媒体）。135 个 Python 测试 + 30 个脚本测试离线全绿。说明页见 [项目主页](https://whykathy.github.io/xhs-likes-pipeline/)。
+**状态：v1.0.0 已发布。** 采集链路（启动浏览器 → 扫码一次 → 自动进赞过页下滑 → 读响应挖 token → 详情解析 → 媒体下载 → OCR → 分类建议 → 落盘 → 人工复核）已完整实现，并在真实账号上跑完 **806 条**（全量 `ok`，0 条缺媒体）。135 个 Python 测试离线全绿。说明页见 [项目主页](https://whykathy.github.io/xhs-likes-pipeline/)。
 
 ## 文档导航
 
@@ -18,21 +18,34 @@
 ## 快速开始
 
 ```bash
-# 1. 启动本地服务（零第三方依赖，只用标准库）
+# 1. 装依赖。只有一个：Playwright，它驱动你本机已经装好的 Chrome
+pip install -r requirements.txt
+
+# 2. 启动本地服务（除浏览器外零依赖，只用标准库）
 python3 -m service serve
 
 # 服务会打印接口地址和配对 token，写进 data/state/runtime.json
 # Ctrl-C 停止；队列在 data/state/queue.sqlite，进程重启不丢
 ```
 
-```text
-# 2. 装油猴脚本
-Tampermonkey → 添加新脚本 → 粘贴 userscript/xhs-likes.user.js 全文 → 保存
+```bash
+# 3. 另开一个终端启动采集，Chrome 会自己弹出来
+python3 -m service capture
 ```
 
-3. 打开小红书网页版「赞过」页（`/user/profile/xxx?tab=liked`），**自己往下滚**。注意是 `liked` 不是 `likes`——写错不会报错，会安静地停在「笔记」标签，采到的是你自己发的帖子。脚本只旁听页面自己发出的请求，不主动发请求、不主动滚动。
+第一次跑会停在登录页：**扫一次码**。登录态存进 `data/browser-profile/`（Chrome 自己的 profile 目录，已 gitignore），之后每次都复用，不必再扫。
 
-右下角会出现一个小徽章：「新收 N · 待发 M · 已入库 K」。入库结果在 `data/raw/note_{id}/`。
+登录后它自己进「赞过」页、自己往下滑，边滑边把 `(note_id, xsec_token)` 投给本地服务。采集结束关掉浏览器窗口就行，服务会继续串行抓正文、下图、OCR、出分类建议。
+
+结果在 `data/raw/note_{id}/`。中途想停，Ctrl-C 或直接关窗口都可以：已投递的条目在队列里，重启不丢。
+
+```bash
+python3 -m service capture --idle 5          # 连续 5 轮没有新条目才算到底（默认 3）
+python3 -m service capture --max-rounds 50   # 最多滑 50 轮（默认 400）
+python3 -m service capture --keep-open       # 结束后留着窗口，便于人工核对
+```
+
+地址里是 `tab=liked` 不是 `tab=likes`。代码写死了正确参数，但你手动改地址栏时要注意：写错不报错，会安静地停在「笔记」标签——采到的是你自己发的帖子。
 
 可选增强：
 
@@ -66,9 +79,9 @@ python3 -m service probe URL # 匿名抓一条笔记，诊断卡在哪一步（�
 `refetch` 的判据只有一个：`store.is_done()`。它是全项目对「这篇齐不齐」的唯一口径——
 口径一多，就会出现「报表说齐了、磁盘上空着」。
 
-### 先探一条，再装脚本
+### 先探一条，确认卡在哪
 
-整个方案有一个前提是**别人实测、我没验证过**的：带 `xsec_token` 的详情页，一个没有任何 cookie 的客户端能不能打开。它决定正文该由后端取还是浏览器取，装之前值得先花一分钟确认：
+某条笔记采不到正文时，别急着怀疑整条链路。`probe` 会单独抓这一条，按固定顺序给出结论：
 
 ```bash
 python3 -m service probe 'https://www.xiaohongshu.com/explore/xxxxxxxx?xsec_token=xxxx&xsec_source=pc_user'
@@ -76,10 +89,10 @@ python3 -m service probe 'https://www.xiaohongshu.com/explore/xxxxxxxx?xsec_toke
 
 | 结论 | 含义 | 下一步 |
 | --- | --- | --- |
-| `ok` | 匿名取到正文/图片/互动数 | 架构成立，继续 |
-| `unavailable` | 笔记删除/私密/token 过期 | 换一条新鲜的链接重试，不是架构问题 |
-| `login_required` | 匿名打不开 | 正文得改由浏览器侧取，或接受本机服务持有 cookie |
-| `no_state` | 没拿到内嵌状态（被拦/改版） | 加 `--dump page.html` 看响应体 |
+| `ok` | 匿名也拿到了正文/图片/互动数 | 这条没问题，问题在队列或节奏 |
+| `unavailable` | 笔记删除/私密/token 过期 | 换一条新鲜的链接重试，不是环境问题 |
+| `login_required` | 匿名打不开。这是**正常结果**——正文本来就由带登录态的浏览器取 | 不用处理，除非所有条目都这样 |
+| `no_state` | 没拿到内嵌状态（被拦 / 改版） | 加 `--dump page.html` 看响应体 |
 | `parse_failed` | 有状态但字段对不上 | 加 `--dump`，改 `detail.parse_detail` 即可，不用重新抓站 |
 
 链接从浏览器地址栏复制即可（必须是打开某篇笔记后的地址，带 `xsec_token`）。APP 的分享短链 `xhslink.com` 不含 note_id，要先打开再从地址栏复制。
@@ -87,8 +100,7 @@ python3 -m service probe 'https://www.xiaohongshu.com/explore/xxxxxxxx?xsec_toke
 跑测试：
 
 ```bash
-python3 -m unittest discover -s tests -t .   # 106 个，全离线，不需要登录
-node tests/userscript.test.mjs               # 30 个，用 vm 模拟页面环境
+python3 -m unittest discover -s tests -t .   # 135 个，全离线，不需要登录
 ```
 
 ---
@@ -97,35 +109,33 @@ node tests/userscript.test.mjs               # 30 个，用 vm 模拟页面环�
 
 先把边界说清楚，比说功能重要：
 
-- **不爬虫。** 没有定时任务、没有后台轮询、没有并发抓取。只有你亲手打开「赞过」页时，它才动。
+- **不爬虫。** 没有定时任务、没有后台轮询、没有并发抓取。只有你执行一次 `capture` 时它才动，滑到底就停。
 - **不复现签名算法。** 不逆向 `x-s` / `x-t`，不调私有接口，不碰验证码。
-- **不持有你的登录态。** cookie、`a1`、`web_session` 一个都不落盘到服务端，本地服务全程不需要登录。
+- **不把登录态交给服务代码。** cookie、`a1`、`web_session` 只存在 `data/browser-profile/` 这个 Chrome profile 里，服务代码不读、不导出、不写进日志或配置。
 - **不替你做分类。** LLM 只给建议和置信度，最终分类权、迁移权、落库权都在人手上。
 
 ## 三条设计原则
 
 | 原则 | 落法 | 为什么 |
 | --- | --- | --- |
-| 人触发 | 只在「赞过」页运行，随手点赞不等于立刻采集 | 自动化频次是风控的主要触发因素 |
-| 串行 | 单批次串行处理，条目间隔 ≥ 3s，单轮上限 50 条 | 请求间隔比请求总量更敏感 |
-| 凭证不出浏览器 | 取数发生在页面内，本地服务只下静态图 + 做 OCR/LLM | 服务端一旦有登录态，数据泄露面从「本机」变成「本机 + 一个持有长期凭证的服务」 |
+| 人触发 | 动手的是一次 `capture` 命令，不是定时任务 | 固定周期是风控最容易识别的特征 |
+| 串行 | 单消费者，并发恒为 1；限的是每分钟请求数，不是两条之间的间隔 | 间隔会被处理耗时吞掉，速率不会 |
+| 凭证不出浏览器 | 取数由 Chrome 带着自己的 cookie 完成 | 服务代码一旦接触登录态，泄露面就从「本机」变成「本机 + 一份长期凭证」 |
 
 ## 数据流
 
 ```text
- 浏览器（Tampermonkey）              本地服务（Python）                 文件系统
-┌──────────────────────────┐   ┌─────────────────────────┐   ┌──────────────────────────┐
-│ 1. 注入页面主世界          │   │ 4. 幂等入队（SQLite）    │   │ data/raw/note_{id}/      │
-│ 2. 旁听页面自身接口响应    │──▶│ 5. GET 详情页 HTML      │──▶│  ├─ meta.json            │
-│ 3. 挖出 note_id + token   │   │ 6. 解析 __INITIAL_STATE__│   │  ├─ raw_text.md          │
-└──────────────────────────┘   │ 7. 下图 → OCR → LLM     │   │  ├─ ocr_text.md          │
-         ▲                      └─────────────────────────┘   │  ├─ detail.html.gz       │
-         │ 脚本自己不发任何请求                                  │  └─ images/01.jpg        │
-         └──────────────────────────────────────────────────────┴──────────────────────────┘
-                                                               │
-                                              人工复核 ─────────┘  填分类 / 目标目录 / 是否加工
-                                                               │
-                                              二期汇总 ────────▶ Obsidian vault
+采集端（Chrome + Playwright）          本地服务（Python）               文件系统
+┌────────────────────────────┐   ┌──────────────────────────┐   ┌──────────────────────┐
+│ 1. 自动进赞过页、自动下滑    │   │ 4. 幂等入队（SQLite）     │   │ data/raw/note_{id}/  │
+│ 2. 读页面自身的接口响应      │──▶│ 5. 浏览器取详情页 HTML    │──▶│  ├─ meta.json        │
+│ 3. 挖出 note_id + token     │   │ 6. 解析 __INITIAL_STATE__ │   │  ├─ raw_text.md      │
+└────────────────────────────┘   │ 7. 下图 → OCR → LLM      │   │  ├─ ocr_text.md      │
+     采集端不发业务请求           └──────────────────────────┘   │  ├─ detail.html.gz   │
+                                                                │  └─ images/01.jpg    │
+                                                                └──────────────────────┘
+                                                   人工复核 ──▶ 填分类 / 目标目录 / 是否加工
+                                                   二期汇总 ──▶ Obsidian vault
 ```
 
 人工复核是流水线上的必经闸门，不是可选步骤：没填分类和目标目录的素材，永远不会进入知识库。
@@ -136,8 +146,8 @@ node tests/userscript.test.mjs               # 30 个，用 vm 模拟页面环�
 
 | 段 | 在哪 | 怎么拿 | 为什么不用别的方式 |
 | --- | --- | --- | --- |
-| 赞过列表 | 浏览器 | 注入页面主世界，旁听页面**自己发出的**接口响应，从响应里挖 `note_id` 与 `xsec_token` | 列表需要登录态；旁听不发请求、不造签名、不依赖 DOM 类名 |
-| 笔记正文 | 浏览器（已登录上下文） | 真实导航一次，从**运行时** `window.__INITIAL_STATE__` 取 `note.noteDetailMap[id].note` | 匿名 GET 与 `context.request` 都拿不到正文，见下 |
+| 赞过列表 | 采集端（Chrome） | 自动下滑，读页面**自己发出的**接口响应，从响应里挖 `note_id` 与 `xsec_token` | 列表需要登录态；不自己发请求、不造签名、不依赖 DOM 类名 |
+| 笔记正文 | 后端（同一个浏览器） | 真实导航一次，从**运行时** `window.__INITIAL_STATE__` 取 `note.noteDetailMap[id].note` | 匿名 GET 与 `context.request` 都拿不到正文，见下 |
 | 图片 / 封面 | 后端 | 直链普通 GET | 无需 Referer、无需凭证 |
 
 四条来自实测的硬事实（不是推断）：
@@ -155,7 +165,7 @@ node tests/userscript.test.mjs               # 30 个，用 vm 模拟页面环�
 
 第 3、4 条是 2026-11-28 那次「806 条里 774 条解析失败」的根因。当时的表现很有欺骗性：日志说「没有 note 数据」，但同一条笔记手动打开一切正常。
 
-浏览器侧**不解析正文**，只做「捡 ID 和 token」这一件事，所以前端改版最多影响一个正则，不会让整条流水线停摆。
+采集端**不解析正文**，只做「捡 ID 和 token」这一件事，所以前端改版最多影响一条挖掘规则，不会让整条流水线停摆。
 
 
 ## 一条素材长什么样
@@ -194,41 +204,39 @@ node tests/userscript.test.mjs               # 30 个，用 vm 模拟页面环�
 
 ```text
 xhs-likes-pipeline/
-├─ userscript/xhs-likes.user.js   # 油猴脚本：旁听 + 挖掘 + 投递（单文件，无构建）
-├─ service/                       # 本地服务：纯标准库，无第三方依赖
-│  ├─ cli.py                      #   serve / doctor / stats / dead / revive / refetch / reparse
+├─ service/                       # 本地服务 + 采集端
+│  ├─ cli.py                      #   capture / serve / doctor / stats / dead / revive / refetch / reparse / probe
 │  ├─ httpapi.py                  #   /ping /v1/ingest /v1/jobs /v1/comments /v1/revive
 │  ├─ queue.py                    #   SQLite 持久队列，claim_next 用 BEGIN IMMEDIATE
 │  ├─ worker.py                   #   单消费者（串行度恒为 1），编排下面五个
 │  ├─ pacing.py                   #   两条通道的速率上限 + 长停顿 + 会话预算
-│  ├─ browser.py                  #   Playwright：登录、导航取数、验证页识别
+│  ├─ browser.py                  #   Playwright：启动采集、自动下滑、CDP 读响应、导航取详情、验证页识别
 │  ├─ detail.py                   #   __INITIAL_STATE__ → 归一字段
 │  ├─ downloader.py               #   媒体直链下载，单张失败不影响其它
 │  ├─ ocr.py                      #   Vision / PaddleOCR 双后端，缺依赖时降级
 │  ├─ classifier.py               #   LLM 分类建议，拿不准就返回空 + low
+│  ├─ config.py                   #   路径、端口、环境变量
 │  └─ store.py                    #   目录契约 + meta 原子写 + 字段校验
 ├─ tests/
 │  ├─ fixtures/                   #   两份模拟详情页 HTML（图文 / 视频）
 │  ├─ test_detail.py              #   解析层：字段归一、id 校验、坏 JSON、new Map 容错
 │  ├─ test_store.py               #   契约层：路径校验、原子写、人工字段保留、完成判据
 │  ├─ test_queue.py               #   队列层：顺序打散、回队重掷、复活、老库升级
-│  ├─ test_browser.py             #   取数层：验证页与「单条失效」的分流判据
+│  ├─ test_browser.py             #   取数层：挖掘规则、验证页与「单条失效」的分流判据
 │  ├─ test_pipeline.py            #   全链路（fixture 驱动，不联网）
 │  ├─ test_api.py                 #   接口层：真起服务，测鉴权与幂等
-│  ├─ test_probe.py               #   探针：五选一结论的判定
-│  └─ userscript.test.mjs         #   脚本层：vm 里跑，测挖掘与投递
+│  └─ test_probe.py               #   探针：五选一结论的判定
 ├─ .github/                       # Issue / PR 模板
 ├─ .pre-commit-config.yaml        # 提交前闸门（私有路径 + 凭证扫描）
 ├─ tools/                         # 闸门脚本：check_paths / check_secrets
 ├─ docs/
 │  └─ index.html                  #   项目主页
-├─ internal/                      # 立项 / PRD / 流程规范（本地私有，gitignore）
-├─ data/                          # 采集产物（gitignore）
+├─ data/                          # 采集产物与浏览器 profile（gitignore）
 ├─ CHANGELOG.md                   # 每个版本改了什么
 └─ CONTRIBUTING.md                # 参与开发：环境、测试、提交前检查
 ```
 
-服务端**没有任何第三方依赖**，这是刻意的：这个项目最容易失败的地方在环境配置，不在代码。一个「装不上 paddle 就跑不起来」的采集工具，实际上等于跑不起来。OCR 缺依赖时只降级，`pipeline_version` 记 `ocr=none`，不把每条素材都打成 `partial`。
+除 Playwright 外**没有任何第三方依赖**：服务、队列、OCR 降级、LLM 调用都只用 Python 3.10+ 标准库。这个项目最容易失败的地方在环境配置，不在代码——一个「装不上 paddle 就跑不起来」的采集工具，实际上等于跑不起来。OCR 缺依赖时只降级，`pipeline_version` 记 `ocr=none`，不把每条素材都打成 `partial`。
 
 ## 参考实现
 
@@ -236,7 +244,7 @@ xhs-likes-pipeline/
 
 | 项目 | 借了什么 |
 | --- | --- |
-| [DajiaoFish/Social-favboard](https://github.com/DajiaoFish/Social-favboard) | 注入主世界旁听 `fetch`/`XHR`；`note_id + xsec_token` 通用挖掘；垃圾标题过滤；本机端口探测 + 配对 token；积压重发 |
+| [DajiaoFish/Social-favboard](https://github.com/DajiaoFish/Social-favboard) | 只读页面自身响应、不自己发请求这条路；`note_id + xsec_token` 通用挖掘；垃圾标题过滤；本机端口探测 + 配对 token；积压重发 |
 | [bonchiang96/xiaohongshu-importer](https://github.com/bonchiang96/xiaohongshu-importer) | `__INITIAL_STATE__` → `noteDetailMap[id].note` 的解析路径；图片直链可匿名下载 |
 | [JoeanAmier/XHS-Downloader](https://github.com/JoeanAmier/XHS-Downloader) | 详情页 HTML 解析路线的交叉验证；请求间隔与重试策略 |
 | [chubbyguan/chubbyskills](https://github.com/chubbyguan/chubbyskills) | 二期：多平台内容入知识库的组织方式 |
@@ -251,7 +259,7 @@ xhs-likes-pipeline/
 
 | 现象 | 看哪一节 |
 | --- | --- |
-| 徽章不动、一条也采不到 | [先探一条，再装脚本](#先探一条再装脚本) |
+| 一条也采不到 | [先探一条，确认卡在哪](#先探一条确认卡在哪) |
 | 采完了但某几条缺图 / 媒体数对不上 | [数据缺口怎么补](#数据缺口怎么补) |
 | 跑着跑着被要求拖动滑块 / 页面打不开 | [跑着跑着被要求验证怎么办](#跑着跑着被要求验证怎么办) |
 | 图片全 403，或整篇只剩正文 | [图片整段 403 与「笔记暂时无法浏览」的区别](#图片整段-403-与笔记暂时无法浏览的区别) |
@@ -264,11 +272,11 @@ xhs-likes-pipeline/
 
 | 限制 | 说明 |
 | --- | --- |
-| 评论只能被动拿到 | 详情页 HTML 里没有评论，它是独立分页接口。一期不主动去要（要模拟滚动+翻页，风控暴露与收益不成比例）。你自己滑到评论区时，旁听会把请求捡下来。**字段映射是尽力而为，没在真实响应上验证过**——所以它缺了不会影响 `source_status`，也不会阻塞任何流程 |
+| 评论只能被动拿到 | 详情页 HTML 里没有评论，它是独立分页接口。一期不主动去要（要模拟滚动+翻页，风控暴露与收益不成比例）。你自己滑到评论区时，那些请求会被顺路存下来。**字段映射是尽力而为，没在真实响应上验证过**——所以它缺了不会影响 `source_status`，也不会阻塞任何流程 |
 | 图片下载未设 Referer | 两个参考实现都没设，说明 CDN 不校验来源。实测补了 Referer、换 https、换 UA 都不改变结果——403 与请求头无关，见下面「图片整段 403」 |
 | 无管理界面 | 人工复核直接改 `meta.json`。这是一期明确的范围外，不是遗漏 |
 | OCR 需要自备环境 | PaddleOCR 在 Apple Silicon 上的安装有坑，先看官方文档。不装不影响采集 |
-| 一个浏览器窗口 | 旁听靠页面自身请求触发，多开标签页会各投各的，靠服务端幂等收敛，不会重复落盘 |
+| 一次一个采集窗口 | `capture` 自己开窗口。同时跑两个会各投各的，靠服务端幂等收敛，不会重复落盘 |
 | 节奏是"每分钟几次"，不是"每条隔几秒" | 详情页 6 篇/分钟、图片 25 张/分钟两条通道分开限速，见下节。800 条要一小时以上，这是刻意的 |
 
 ### 为什么限的是速率，不是间隔
@@ -392,7 +400,7 @@ pre-commit install
 
 ## 风险申明
 
-平台前端与接口会不定期变更，脚本的页面选择器属于预期维护项。本项目依靠你自己的浏览器会话工作，不逆向私有接口，尽可能降低账号风险，但**无法完全规避平台风控**。使用即表示你理解并自行承担该风险；请勿用于批量采集、商业抓取或任何违反平台条款的用途。
+平台前端与接口会不定期变更，响应结构与页面结构属于预期维护项。本项目依靠你自己浏览器里已有的登录态工作，不逆向私有接口，尽可能降低账号风险，但**无法完全规避平台风控**。使用即表示你理解并自行承担该风险；请勿用于批量采集、商业抓取或任何违反平台条款的用途。
 
 ## 版本路线
 
@@ -400,7 +408,7 @@ pre-commit install
 
 | 版本 | 内容 | 状态 |
 | --- | --- | --- |
-| v1.0.0 | 一期交付：旁听采集 → 详情解析 → 媒体下载 → OCR → 分类建议 → 人工闸门。真实账号 806 条全量归档 | 已发布（2026-11-29） |
+| v1.0.0 | 一期交付：自动采集 → 详情解析 → 媒体下载 → OCR → 分类建议 → 人工闸门。真实账号 806 条全量归档 | 已发布（2026-11-29） |
 | v1.1.0 | 补强：AC-7 的 OCR 质量测量、图片走浏览器通道、`processing` 残留自动回收、临时脚本归位、CI | [进行中](https://github.com/WhyKathy/xhs-likes-pipeline/milestone/2) |
 | v2.0.0 | 二期：汇总入库（多目标映射 + 每目录索引 + 增量冲突），可选视频 ASR | [未开始](https://github.com/WhyKathy/xhs-likes-pipeline/milestone/3) |
 

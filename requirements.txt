@@ -1,10 +1,19 @@
-# 必需的第三方依赖：没有。
+# 必需：Playwright。它驱动本机 Chrome 完成列表采集与详情抓取。
 #
-# 本地服务（service/）只使用 Python 3.10+ 标准库：http.server、sqlite3、
-# urllib、gzip、json。这样做的原因是这个项目最容易失败的地方在环境配置，
-# 不在代码本身——一个"装不上 paddle 就跑不起来"的采集工具，实际上等于跑不起来。
+# 为什么这是必需的，不是可选增强：
+#   1. 列表里每条笔记的 xsec_token 只出现在页面自己发出的响应里，卡片 href 里没有；
+#   2. 详情页正文由登录后的服务端渲染，裸 HTTP 请求只能拿到约 37KB 空壳。
+# 两条都需要一个真实浏览器，所以没有"纯 Python 也能跑"的降级路径。
 #
+# 不需要再执行 `playwright install`：代码用 channel="chrome" 调用本机已装的
+# Chrome，不额外下载 chromium。机器上没有 Chrome 时才需要装一个。
+playwright>=1.40
+
+# 除浏览器外不再引入第二个必需依赖：本地服务与流水线只用 Python 3.10+ 标准库
+# （http.server、sqlite3、urllib、gzip、json）。一个"装不上就跑不起来"的采集
+# 工具，实际上等于跑不起来。
+
 # 可选增强见 requirements-ocr.txt。LLM 分类走 OpenAI 兼容的 HTTP 接口，
 # 用 urllib 直接发请求，不需要 SDK。
-#
-# 开发（仅运行测试时需要）：Python 3.10+ 自带的 unittest；油猴脚本测试需要 Node 18+。
+
+# 开发（仅运行测试时需要）：Python 3.10+ 自带的 unittest，不装任何东西。

@@ -325,8 +325,8 @@
     <div class="flow">
       <div class="step">
         <div class="n">1</div>
-        <h4>旁听列表</h4>
-        <p>页面自己发出的接口响应被抄一份，从里面挖出 <code>note_id</code> 与 <code>xsec_token</code>。</p>
+        <h4>读响应取列表</h4>
+        <p>浏览器自动下滑，页面自己发出的接口响应被抄一份，从里面挖出 <code>note_id</code> 与 <code>xsec_token</code>。</p>
       </div>
       <div class="step">
         <div class="n">2</div>
@@ -363,9 +363,9 @@
     </div>
     <div class="arch">
       <div class="panel">
-        <div class="ph"><b>浏览器侧</b><span>有登录态</span></div>
+        <div class="ph"><b>采集端</b><span>Chrome + Playwright</span></div>
         <ul>
-          <li>注入主世界，旁听页面自身的 <code>fetch</code> / XHR</li>
+          <li>自动进赞过页、自动下滑、CDP 读页面自身的响应</li>
           <li>通用挖掘：任何一层同时有 note_id 与 xsec_token</li>
           <li>垃圾占位卡过滤（举报页脚 / ｜…｜ 结构）</li>
           <li>批次投递 + 指数退避 + 积压重发</li>
@@ -407,12 +407,12 @@
     <p class="arch-note">
       为什么「列表」必须在浏览器里取：小红书的业务接口要 <code>x-s</code> / <code>x-t</code> / <code>x-s-common</code> 三个签名头，
       签名由前端 JS 现场计算，输入含请求路径、请求体和 <code>a1</code> cookie。后端裸请求要么复现整套混淆算法（逆向，且一改就失效），
-      要么走不通；脚本里 <code>fetch</code> 同源接口同样不会自动带签名。所以脚本一个请求都不发，
-      只去读页面自己已经拿到的响应。<code>note_id</code> 与 <code>xsec_token</code> 就藏在那里面。
+      要么走不通。所以采集端一个业务请求都不发，只去读页面自己已经拿到的响应。<code>note_id</code> 与 <code>xsec_token</code> 就藏在那里面。
       <br><br>
-      为什么「正文」可以在后端取：详情页 HTML 里内嵌了 <code>window.__INITIAL_STATE__</code>，
-      带 <code>xsec_token</code> 时匿名 GET 就能拿到完整的正文、图片列表、互动数，
-      不需要 cookie、不需要签名。既然结构化 JSON 就在页面里，就没有理由再解析 DOM。
+      为什么「正文」必须在带登录态的浏览器里取：详情页 HTML 里内嵌了 <code>window.__INITIAL_STATE__</code>，
+      但匿名请求拿到的只是约 37KB 空壳——<code>__INITIAL_STATE__</code> 在，<code>noteDetailMap</code> 是空的。
+      正文由登录后的服务端下发，所以同一个 URL 必须由已登录的浏览器打开，裸 HTTP 拿不到。
+      既然结构化 JSON 就在页面里，就没有理由再解析 DOM。
     </p>
   </div>
 </section>
@@ -523,16 +523,16 @@
     </div>
     <div class="road">
       <div class="row done"><span class="m">M0</span><span class="d">spike：图片直链是否只需 Referer；详情页能否匿名取到 __INITIAL_STATE__</span><span class="s">已确认</span></div>
-      <div class="row"><span class="m">M0'</span><span class="d">真账号验证一次：旁听能否挖到 note_id 与 xsec_token 的配对</span><span class="s">待验证</span></div>
+      <div class="row done"><span class="m">M0'</span><span class="d">真账号验证：挖到 note_id 与 xsec_token 的配对，806 条全量归档</span><span class="s">已确认</span></div>
       <div class="row done"><span class="m">M1</span><span class="d">骨架：目录契约、幂等 ingest、SQLite 持久队列、worker 单消费者</span><span class="s">完成</span></div>
-      <div class="row done"><span class="m">M2</span><span class="d">油猴脚本：主世界旁听注入、通用挖掘、垃圾过滤、积压重发</span><span class="s">完成</span></div>
+      <div class="row done"><span class="m">M2</span><span class="d">采集端：启动浏览器、自动下滑、读页面响应、通用挖掘、垃圾过滤、积压重发</span><span class="s">完成</span></div>
       <div class="row done"><span class="m">M3</span><span class="d">详情解析 + 媒体下载 + OCR + LLM 分类建议（缺环境自动降级）</span><span class="s">完成</span></div>
       <div class="row"><span class="m">M4</span><span class="d">人工复核：状态机与 dead/revive/reparse 已就绪，无管理界面</span><span class="s">部分</span></div>
       <div class="row"><span class="m">M5</span><span class="d">汇总入库：不可变卡片 + 每目录可重算索引（二期）</span><span class="s">未开始</span></div>
     </div>
     <p style="margin-top:18px;font-size:12.5px;color:var(--muted);line-height:1.9">
-      114 个测试全部离线运行：90 项 Python（契约 / 解析 / 队列 / 接口 / 全链路 fixture）+
-      24 项脚本（vm 里模拟页面环境，验证挖掘与投递）。不需要登录，也不请求真实站点。
+      135 个测试全部离线运行：契约 / 解析 / 队列 / 接口 / 取数 / 全链路 fixture。
+      不需要登录，也不请求真实站点。
     </p>
   </div>
 </section>

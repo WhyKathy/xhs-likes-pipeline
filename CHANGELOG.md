@@ -13,6 +13,12 @@ OCR 质量测量（AC-7）、图片走浏览器通道、`processing` 残留自�
 - **内部文档移出仓库**：立项说明、PRD、流程规范、方法论不再随仓库分发，改为本地 `internal/` 目录并加入 `.gitignore`。它们是维护者自己的判断依据，不是使用者需要的东西；放在公开仓库里只会让人分不清哪些文件该读。README 与 CONTRIBUTING 已覆盖使用与协作所需的全部信息，不再指向仓库内不存在的文件。
 - **提交前闸门改用 `pre-commit`**：原来靠 `git config core.hooksPath .githooks` 手动指目录，现在走标准做法 `pip install pre-commit && pre-commit install`，钩子定义在 `.pre-commit-config.yaml`，两个脚本在 `tools/`。
 - 闸门补两类拦截：`internal/`（内部文档）与 `browser-profile/`（登录态，原来只靠 `data/` 间接覆盖）。凭证扫描改为独立脚本，识别 `a1=`、`web_session=`、`xsec_token=` 的真实值形态，模板占位符不会误报。
+- **`requirements.txt` 不再是空的**：Playwright 从「代码里偷偷 import」变成显式声明的必需依赖。README 原来把「零第三方依赖」和「装油猴脚本」写成安装步骤，实际主路径早就需要浏览器驱动，照文档走会撞 `ModuleNotFoundError`。
+
+### 移除
+
+- **油猴脚本通道**（`userscript/xhs-likes.user.js` 与 `tests/userscript.test.mjs`，共 1480 行、30 项测试）：`capture` 命令用 Playwright 驱动本机 Chrome，做的是同一件事——扫码一次、自动进赞过页、自动下滑、读页面自己发出的响应挖 `(note_id, xsec_token)`，且不必装扩展、不必手动开页。两套采集器意味着两份文档、两套测试、两种故障模式，只留一条。
+- **升级注意**：之前只装油猴、没装 Playwright 的用户，升级后需 `pip install -r requirements.txt` 才能采集（不需要 `playwright install`，代码调用本机已装的 Chrome）。`data/raw/` 下已采素材不受影响；脚本侧的 `processed` / `pending` 缓存可直接丢弃——服务端以 `raw/note_{id}/` 与队列为准。
 
 ## [1.0.0] - 2026-11-29
 
@@ -48,5 +54,5 @@ OCR 质量测量（AC-7）、图片走浏览器通道、`processing` 残留自�
 - 视频不做 ASR（D6），只存封面与文案；`video_url` 已落盘，二期接 ASR 不必重抓。
 - 无管理界面。复核靠改 `meta.json` 的 `review_status` / `migrate_targets`。
 - AC-7（OCR 质量）与 AC-8（分类可用性）**没有正式测量**——前者缺标注集，后者需人工判定 30 篇。
-- 无 CI，测试结论目前只来自本机（135 Python + 30 脚本）。
+- 无 CI，测试结论目前只来自本机（135 Python；v1.0.0 时另有 30 项脚本测试，已在 Unreleased 移除）。
 - 限速只降低风控概率，不能消除。被要求验证时按 README「出问题怎么查」停机冷却，不要硬扛。
