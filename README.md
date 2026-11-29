@@ -4,16 +4,14 @@
 
 小红书网页版「赞过」是一份只会增长的列表：不能全文检索、图片里的文字搜不到、不能导出、跟本地知识库完全隔离。这个项目在**本地**搭一条流水线，把赞过的笔记抓成原始素材（正文 / 原图 / OCR 文本），给一条 AI 分类建议，剩下的判断权全部留给人。
 
-**状态：v1.0.0 已发布。** 采集链路（脚本旁听 → 详情解析 → 媒体下载 → OCR → 分类建议 → 落盘 → 人工复核字段）已完整实现，并在真实账号上跑完 **806 条**（全量 `ok`，0 条缺媒体）。135 个 Python 测试 + 30 个脚本测试离线全绿。设计文档见 [prd.md](./prd.md)，流程规范见 [docs/流程规范.md](./docs/流程规范.md)，说明页见 [项目主页](https://whykathy.github.io/xhs-likes-pipeline/)。
+**状态：v1.0.0 已发布。** 采集链路（脚本旁听 → 详情解析 → 媒体下载 → OCR → 分类建议 → 落盘 → 人工复核字段）已完整实现，并在真实账号上跑完 **806 条**（全量 `ok`，0 条缺媒体）。135 个 Python 测试 + 30 个脚本测试离线全绿。说明页见 [项目主页](https://whykathy.github.io/xhs-likes-pipeline/)。
 
 ## 文档导航
 
 | 想知道 | 看 |
 | --- | --- |
-| 为什么做这个、做到什么算完、什么情况停手 | [project-outline.md](./project-outline.md) |
-| 做成什么样：需求、数据契约、验收标准（AC） | [prd.md](./prd.md) |
-| 怎么改、怎么发：分支、提交、PR、Release 规则 | [docs/流程规范.md](./docs/流程规范.md) |
-| 怎么把环境跑起来、提交前检查什么 | [CONTRIBUTING.md](./CONTRIBUTING.md) |
+| 怎么装、怎么跑、出问题怎么查 | 本页下文（快速开始 / 排障） |
+| 怎么参与：环境、测试、提交前检查 | [CONTRIBUTING.md](./CONTRIBUTING.md) |
 | 这个版本改了什么、升上去要注意什么 | [CHANGELOG.md](./CHANGELOG.md) |
 | 下一步做什么 | [Issues](https://github.com/WhyKathy/xhs-likes-pipeline/issues) 与[里程碑](https://github.com/WhyKathy/xhs-likes-pipeline/milestones) |
 
@@ -219,14 +217,13 @@ xhs-likes-pipeline/
 │  ├─ test_api.py                 #   接口层：真起服务，测鉴权与幂等
 │  ├─ test_probe.py               #   探针：五选一结论的判定
 │  └─ userscript.test.mjs         #   脚本层：vm 里跑，测挖掘与投递
-├─ .github/                       # Issue / PR 模板（固定四段结构与 AC 对照）
+├─ .github/                       # Issue / PR 模板
+├─ .pre-commit-config.yaml        # 提交前闸门（私有路径 + 凭证扫描）
+├─ tools/                         # 闸门脚本：check_paths / check_secrets
 ├─ docs/
-│  ├─ 流程规范.md                 #   七阶段 + 出口条件 + 分支/PR/发布规则
-│  ├─ 产品开发全流程.md           #   方法论：为什么这么分阶段
 │  └─ index.html                  #   项目主页
+├─ internal/                      # 立项 / PRD / 流程规范（本地私有，gitignore）
 ├─ data/                          # 采集产物（gitignore）
-├─ project-outline.md             # 立项：痛点、成功标准、放弃标准、范围红线
-├─ prd.md                         # 需求与契约（唯一需求源）
 ├─ CHANGELOG.md                   # 每个版本改了什么
 └─ CONTRIBUTING.md                # 参与开发：环境、测试、提交前检查
 ```
@@ -235,7 +232,7 @@ xhs-likes-pipeline/
 
 ## 参考实现
 
-这套设计不是凭空想的，取数路径是从几个公开项目里读出来的，详见 [prd.md §13](./prd.md)。
+这套设计不是凭空想的，取数路径是从几个公开项目里读出来的，四条关键结论都做过交叉验证。
 
 | 项目 | 借了什么 |
 | --- | --- |
@@ -372,22 +369,24 @@ python3 -m service serve
 
 ## 隐私
 
-仓库里只有代码。以下内容由 `.gitignore` + `.githooks/pre-commit` 双层拦截，绝不提交：
+仓库里只有代码。以下内容由 `.gitignore` + pre-commit 钩子双层拦截，绝不提交：
 
 ```text
 data/            # 全部采集素材（正文、图片、OCR、meta、评论）
+internal/        # 立项、PRD、流程规范
 *.log  logs/     # 日志
 .env  .env.*     # 环境与密钥
 cookie / a1 / web_session 相关文件
 ```
 
-钩子要手动启用一次——git 的设计里钩子不随仓库分发，所以只能你本地装：
+钩子要手动装一次——git 的设计里钩子不随仓库分发：
 
 ```bash
-git config core.hooksPath .githooks
+pip install pre-commit
+pre-commit install
 ```
 
-装了之后，`git add -f data/raw/xxx/meta.json` 会被直接拒绝提交。`.gitignore` 只是「默认不跟踪」，一句 `-f` 就能绕过；而这类失误不可逆——一旦 push 到公开仓库，素材和 cookie 就进了别人的 clone。
+装了之后，`git add -f data/raw/xxx/meta.json` 会在提交时被直接拒绝。`.gitignore` 只是「默认不跟踪」，一句 `-f` 就能绕过；而这类失误不可逆——一旦 push 到公开仓库，素材和 cookie 就进了别人的 clone。
 
 `data/` 下的 `meta.json` 含人工分类与迁移记录，`comments.md` 含他人 UGC —— 这两类最容易在截图、贴代码、提 issue 时误带出去，提交前请自查。
 
@@ -397,7 +396,7 @@ git config core.hooksPath .githooks
 
 ## 版本路线
 
-路线图只到里程碑粒度，具体待办在 [Issues](https://github.com/WhyKathy/xhs-likes-pipeline/issues)。想加东西先改 [prd.md](./prd.md)，再开 Issue（见[流程规范 §3](./docs/流程规范.md)）。
+路线图只到里程碑粒度，具体待办在 [Issues](https://github.com/WhyKathy/xhs-likes-pipeline/issues)。想加东西先开 Issue 说清场景与理由，讨论后再动手——不要直接提实现好的 PR。
 
 | 版本 | 内容 | 状态 |
 | --- | --- | --- |

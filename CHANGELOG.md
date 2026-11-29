@@ -8,6 +8,12 @@
 下一个版本 v1.1.0 的范围见[里程碑](https://github.com/WhyKathy/xhs-likes-pipeline/milestone/2)：
 OCR 质量测量（AC-7）、图片走浏览器通道、`processing` 残留自动回收、临时脚本归位、CI。
 
+### 变更
+
+- **内部文档移出仓库**：立项说明、PRD、流程规范、方法论不再随仓库分发，改为本地 `internal/` 目录并加入 `.gitignore`。它们是维护者自己的判断依据，不是使用者需要的东西；放在公开仓库里只会让人分不清哪些文件该读。README 与 CONTRIBUTING 已覆盖使用与协作所需的全部信息，不再指向仓库内不存在的文件。
+- **提交前闸门改用 `pre-commit`**：原来靠 `git config core.hooksPath .githooks` 手动指目录，现在走标准做法 `pip install pre-commit && pre-commit install`，钩子定义在 `.pre-commit-config.yaml`，两个脚本在 `tools/`。
+- 闸门补两类拦截：`internal/`（内部文档）与 `browser-profile/`（登录态，原来只靠 `data/` 间接覆盖）。凭证扫描改为独立脚本，识别 `a1=`、`web_session=`、`xsec_token=` 的真实值形态，模板占位符不会误报。
+
 ## [1.0.0] - 2026-11-29
 
 一期交付。真实账号实测：**806 条全量归档，全部 `ok`，0 条缺媒体，2983 个媒体文件，OCR 416 篇**。
