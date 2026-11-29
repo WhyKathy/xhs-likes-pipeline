@@ -106,6 +106,11 @@ class Pipeline:
             html = self._fetch(note_id, token, source_of(source_url))
         except PermanentFailure as e:
             return self._write_invalid(note_id, source_url, capture_via, str(e))
+        except detail.NoteUnavailable as e:
+            # 单条不可浏览（token 过期/已删除/300031）。不是环境问题：
+            # 记 invalid 等下一次采集拿到新 token 时由 enqueue 复活，
+            # 绝不能进 _soft_fails——那会把整个会话判成被风控。
+            return self._write_invalid(note_id, source_url, capture_via, f"笔记不可浏览（{e}）")
         except detail.DetailError as e:
             return self._write_invalid(note_id, source_url, capture_via, f"详情抓取失败: {e}")
 

@@ -204,6 +204,32 @@ class TestFailures(PipeCase):
         self.assertEqual(res["status"], "invalid")
         self.assertIn("不匹配", res["reason"])
 
+    def test_note_unavailable_does_not_stop_session(self):
+        """一条 token 过期不能把整轮采集判成风控。
+
+        这是实测踩出来的：/404?...&error_code=300031 的落地页 URL 里带
+        verifyMsg 参数，被抓成「要求验证」，于是队列第一条过期笔记就让
+        整个会话停机，剩下的作业再也推不动。
+        """
+        boom = detail.NoteUnavailable("笔记不可浏览（error_code=300031，当前笔记暂时无法浏览）")
+        with mock.patch.object(detail, "fetch_html", side_effect=boom):
+            for _ in range(4):
+                res = self.pipe.process(IMG_ID, url_for(IMG_ID))
+                self.assertEqual(res["status"], "invalid")
+                self.assertNotIn("详情抓取失败", res["reason"])
+
+    def test_unavailable_page_counts_as_dead_not_soft_fail(self):
+        """连着几条 300031 不该累加 _soft_fails（累到 3 就误判环境变了）。"""
+        boom = detail.NoteUnavailable("笔记不可浏览（error_code=300031）")
+        with mock.patch.object(detail, "fetch_html", side_effect=boom):
+            for i in range(4):
+                self.pipe.queue.enqueue(IMG_ID, url_for(IMG_ID))
+                try:
+                    self.pipe.run_once()
+                except detail.SiteRestricted as e:
+                    self.fail(f"第 {i + 1} 条 300031 被误判成风控：{e}")
+        self.assertEqual(self.pipe._soft_fails, 0)
+
 
 class TestHumanFieldsPreserved(PipeCase):
     def test_recollect_keeps_human_decisions(self):

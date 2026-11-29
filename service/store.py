@@ -198,10 +198,13 @@ def is_done(root: Path, note_id: str) -> bool:
         return False
 
     # 正文说有图、实际没落全：这是缺数据，不是"完成得差一点"。
-    # 只对图文笔记成立——视频笔记的 image_count 是封面数（1），media 是视频本身。
-    if status == "partial" and meta.get("note_type") == "image":
-        if int(meta.get("image_count") or 0) > len(meta.get("media") or []):
-            return False
+    # 判据对两种笔记都成立，不再限定图文：视频笔记的 image_count 是封面数（恒 1），
+    # media 是封面那一项，所以"封面没下到"同样是 image_count > len(media)。
+    # 依据是全量 806 条实测——771 条 ok 的 image_count 与媒体数逐条相等，
+    # 没有一条反例，说明这个等式是这个 schema 的不变式。
+    # 早先只判图文，导致 27 条视频笔记（403 窗口期采的，0 媒体）被当完成永久固化。
+    if int(meta.get("image_count") or 0) > len(meta.get("media") or []):
+        return False
     return True
 
 

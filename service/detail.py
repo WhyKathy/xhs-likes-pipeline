@@ -63,6 +63,21 @@ class SiteRestricted(Exception):
     """
 
 
+class NoteUnavailable(DetailError):
+    """这条笔记此刻打不开（token 过期 / 已删除 / 300031「当前笔记暂时无法浏览」）。
+
+    为什么单列一类：它长得像风控——同样是 302 到另一个页面——但处置完全相反。
+    笔记不可浏览只是这一条的事，记 invalid 等下次采集拿到新 token 再复活；
+    把它当风控会让一条过期 token 直接把整个会话停掉，128 条待抓跑不动。
+    实测判据：重定向到 `/404?source=/404/sec_xxx&error_code=300031
+    &error_msg=当前笔记暂时无法浏览`，页面标题里根本没有验证字样。
+    """
+
+    def __init__(self, msg: str, code: str = ""):
+        super().__init__(msg, retryable=False)
+        self.code = code
+
+
 def build_url(note_id: str, token: str, source: str = "pc_user") -> str:
     from urllib.parse import quote
 

@@ -22,6 +22,7 @@ import time
 import urllib.error
 import urllib.request
 from pathlib import Path
+from urllib.parse import parse_qs, unquote, urlparse
 
 from .config import Config
 
@@ -211,6 +212,41 @@ def wait_for_login(page, log, timeout_s: int = 300) -> str:
     return ""
 
 
+def classify_guard(raw_url: str, hit: str = "") -> tuple[str, str]:
+    """把「页面现在停在哪」分成三类：restricted / unavailable / ok。
+
+    返回值 (判定, 说明)。抽成纯函数是为了能离线测：这类判据写错了不会报错，
+    只会表现为「整轮采集莫名停机」，靠真账号复现一次成本太高。
+    """
+    url = (raw_url or "").lower()
+    try:
+        sp = urlparse(raw_url or "")
+    except ValueError:
+        sp = None
+    path = (sp.path if sp else "").lower()
+    q = parse_qs(sp.query) if sp else {}
+    err_code = (q.get("error_code") or [""])[0]
+    err_msg = (q.get("error_msg") or [""])[0]
+    if not err_msg and "error_msg=" in url:
+        try:
+            err_msg = unquote(url.split("error_msg=")[1].split("&")[0])
+        except (IndexError, ValueError):
+            err_msg = ""
+
+    # 真验证页：正文有验证字样，或路径就是验证/登录入口。
+    # 只看路径不看查询串——`/404?...&verifyMsg=` 是错误页的常驻参数，
+    # 拿它当「验证」会让一条过期 token 停掉整个会话（实测踩过）。
+    if hit or path.startswith(("/verify", "/captcha", "/website-login")):
+        return "restricted", f"站点要求验证（命中「{hit or path}」）：{raw_url}"
+
+    # 单条笔记不可浏览：404 落地页，或 300031「当前笔记暂时无法浏览」。
+    if path.startswith("/404") or err_code == "300031" or "暂时无法浏览" in err_msg:
+        return "unavailable", (
+            f"笔记不可浏览（error_code={err_code or '-'}，{err_msg or '无说明'}）"
+        )
+    return "ok", ""
+
+
 class BrowserFetch:
     """用已登录的浏览器上下文抓详情页。
 
@@ -351,18 +387,26 @@ class BrowserFetch:
     }"""
 
     def _check_restricted(self) -> None:
+        """区分三种情况：真风控 / 单条笔记不可浏览 / 正常。
+
+        判据见 classify_guard：之前只看整条 URL 里有没有 `verify`，结果被
+        `/404?...&verifyMsg=` 这个查询参数骗了——那是「当前笔记暂时无法浏览」
+        （error_code=300031）的落地页，不是验证页。误判的代价不是多一条
+        invalid，而是整轮采集直接停机：128 条待抓里只要有一条 token 过期，
+        队列就再也推不动。
+        """
         from . import detail
 
         try:
             r = self._page.evaluate(self._RESTRICT_JS) or {}
         except Exception:
             return
-        hit = (r.get("hit") or "").strip()
-        url = (r.get("url") or "").lower()
-        if hit or re.search(r"verify|captcha|/website-login", url):
-            raise detail.SiteRestricted(
-                f"站点要求验证（命中「{hit or url}」）：{r.get('url')}"
-            )
+
+        verdict, why = classify_guard(r.get("url") or "", (r.get("hit") or "").strip())
+        if verdict == "restricted":
+            raise detail.SiteRestricted(why)
+        if verdict == "unavailable":
+            raise detail.NoteUnavailable(why)
 
     def _content(self, tries: int = 3) -> str:
         """读 DOM。页面在跳转时 content() 会直接抛异常，等一下再读。

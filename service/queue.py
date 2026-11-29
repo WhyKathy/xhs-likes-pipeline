@@ -229,6 +229,30 @@ class Queue:
             ).fetchall()
             return [dict(r) for r in rows]
 
+    def reopen(self, note_ids: list[str]) -> int:
+        """把已完成的作业重新排队。用于「队列说完成了、落盘其实不完整」。
+
+        和 revive 分开：revive 处理的是 failed/dead（请求失败），这里处理的是
+        done 但缺数据（请求成功、媒体没落全）。合并成一个命令的后果是，
+        一次「补缺口」会把所有失败条目也重打一遍。
+        """
+        if not note_ids:
+            return 0
+        n = 0
+        with self._conn() as c:
+            for nid in note_ids:
+                cur = c.execute(
+                    f"UPDATE jobs SET status='queued', attempts=0, shuffle_key={_RAND_SQL},"
+                    " last_error='', updated_at=? WHERE note_id=? AND status='done'",
+                    (store.now_iso(), nid),
+                )
+                n += cur.rowcount
+        return n
+
+    def done_ids(self) -> list[str]:
+        with self._conn() as c:
+            return [r["note_id"] for r in c.execute("SELECT note_id FROM jobs WHERE status='done'")]
+
     def revive(self, note_ids: list[str] | None = None) -> int:
         """把 failed/dead 重新排队。人工排障后手动触发（PRD：失效条目不自动重试）。
 

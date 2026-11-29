@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import unittest
 
-from service.browser import harvest, source_url
+from service.browser import classify_guard, harvest, source_url
 
 IMG_ID = "65f0a1c2d3e4f5a6b7c8d9e0"
 
@@ -56,6 +56,48 @@ class TestSourceUrl(unittest.TestCase):
         self.assertIn(f"/explore/{IMG_ID}", u)
         self.assertIn("xsec_token=A%20B", u)  # token 里可能有 + / =，必须编码
         self.assertIn("xsec_source=pc_user", u)
+
+
+# 这条 URL 是从真实日志里抄下来的。它把「笔记不可浏览」伪装成了「要求验证」：
+# 路径是 /404，查询串里带 verifymsg（错误页的常驻参数，不是验证页的标记）。
+_BAD_NOTE_URL = (
+    "https://www.xiaohongshu.com/404?source=/404/sec_mKKqpStJ"
+    "&redirectPath=https%3A%2F%2Fwww.xiaohongshu.com%2Fexplore%2F6589938b000000001500210d"
+    "&error_code=300031&error_msg=%E5%BD%93%E5%89%8D%E7%AC%94%E8%AE%B0%E6%9A%82%E6%97%B6"
+    "%E6%97%A0%E6%B3%95%E6%B5%8F%E8%A7%88&uuid=abc&verifyMsg="
+)
+
+
+class TestClassifyGuard(unittest.TestCase):
+    """判据写错的代价是整轮停机，不是少一条数据，所以逐条钉住。"""
+
+    def test_300031_is_unavailable_not_restricted(self):
+        verdict, why = classify_guard(_BAD_NOTE_URL)
+        self.assertEqual(verdict, "unavailable")
+        self.assertIn("300031", why)
+
+    def test_verify_msg_param_alone_does_not_trigger(self):
+        # 只有查询串里的 verifyMsg，正文也没有验证字样：不是风控
+        self.assertNotEqual(classify_guard(_BAD_NOTE_URL)[0], "restricted")
+
+    def test_plain_404_is_unavailable(self):
+        self.assertEqual(classify_guard("https://www.xiaohongshu.com/404")[0], "unavailable")
+
+    def test_verify_path_is_restricted(self):
+        self.assertEqual(
+            classify_guard("https://www.xiaohongshu.com/website-login/verify?a=1")[0], "restricted"
+        )
+
+    def test_body_mark_is_restricted(self):
+        verdict, why = classify_guard(
+            "https://www.xiaohongshu.com/explore/" + IMG_ID, hit="拖动滑块"
+        )
+        self.assertEqual(verdict, "restricted")
+        self.assertIn("拖动滑块", why)
+
+    def test_normal_note_page_is_ok(self):
+        u = source_url(IMG_ID, "TOK")
+        self.assertEqual(classify_guard(u)[0], "ok")
 
 
 if __name__ == "__main__":

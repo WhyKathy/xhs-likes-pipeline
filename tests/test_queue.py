@@ -81,6 +81,20 @@ class QueueOrderCase(unittest.TestCase):
         self.assertEqual(row["attempts"], 0)
         self.assertNotEqual(before, row["shuffle_key"])
 
+    def test_reopen_requeues_done_but_leaves_failed_alone(self):
+        """补缺口只能重排 done，不能把 failed/dead 一起重打一遍。"""
+        self.q.enqueue("d1", url_for(1))
+        self.q.enqueue("f1", url_for(2))
+        self.q.claim_next()
+        self.q.finish("d1", 1)
+        self.q.fail("f1", "失效", 1, dead=True)
+
+        self.assertEqual(self.q.reopen(["d1", "f1"]), 1)
+        self.assertEqual(self.q.get("d1")["status"], "queued")
+        self.assertEqual(self.q.get("d1")["attempts"], 0)
+        self.assertEqual(self.q.get("f1")["status"], "dead")
+        self.assertEqual(self.q.done_ids(), [])
+
     def test_old_db_gets_keys_backfilled(self):
         """老库升级：存量行的键全是默认 0 的话，打乱只对新入库生效。"""
         db = self.tmp / "old.sqlite"

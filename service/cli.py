@@ -5,6 +5,7 @@
     python -m service stats      # 队列统计
     python -m service dead       # 列出失效条目
     python -m service revive     # 重新排队失效条目
+    python -m service refetch    # 重新排队「已完成但媒体没落全」的条目
     python -m service reparse    # 用存档 HTML 重新解析（改了解析规则后回填）
     python -m service probe URL  # 匿名抓一条笔记，诊断卡在哪一步（不写数据）
     python -m service capture    # 开浏览器扫码登录，自动采集赞过页
@@ -149,6 +150,34 @@ def cmd_revive(args) -> int:
     queue = Queue(cfg.queue_db)
     n = queue.revive(args.note_ids or None)
     print(f"已重新排队 {n} 条。")
+    return 0
+
+
+def cmd_refetch(args) -> int:
+    """把「队列说完成了、落盘其实不完整」的作业重新排队。
+
+    为什么要这个命令：数据缺口有两种来源——请求失败（队列里看得见，failed/dead）
+    和请求成功但内容没落全（partial + 媒体为 0）。后者在统计里只表现为一个
+    partial 计数，没人知道具体是哪几篇、也不知道该补哪几篇。这个命令把
+    "缺什么"翻译成"重排哪几条"，跑完一轮队列就自愈了。
+
+    判据只有一个：store.is_done()。它是全项目对"这篇齐不齐"的唯一口径，
+    别再另写一套——口径一多，就会出现"报表说齐了、磁盘上空着"。
+    """
+    cfg = Config().ensure()
+    queue = Queue(cfg.queue_db)
+    ids = queue.done_ids()
+    need = [nid for nid in ids if not store.is_done(cfg.raw_dir, nid)]
+    if not need:
+        print(f"已完成 {len(ids)} 条，没有发现不完整的条目。")
+        return 0
+    n = queue.reopen(need)
+    print(f"扫描 {len(ids)} 条已完成作业，发现 {len(need)} 条不完整（媒体未落全/占位 meta）。")
+    print(f"已重新排队 {n} 条。接着跑： python3 -m service serve")
+    for nid in need[:10]:
+        print(f"  {nid}")
+    if len(need) > 10:
+        print(f"  …… 另有 {len(need) - 10} 条")
     return 0
 
 
@@ -387,6 +416,9 @@ def main(argv: list[str] | None = None) -> int:
     rv = sub.add_parser("revive", help="重新排队失效条目")
     rv.add_argument("note_ids", nargs="*", help="指定 note_id；留空表示全部")
     rv.set_defaults(func=cmd_revive)
+
+    rf = sub.add_parser("refetch", help="把不完整的已完成条目重新排队（补媒体缺口）")
+    rf.set_defaults(func=cmd_refetch)
 
     rp = sub.add_parser("reparse", help="用存档 HTML 重新解析")
     rp.set_defaults(func=cmd_reparse)
