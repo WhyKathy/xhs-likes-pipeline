@@ -22,6 +22,8 @@ AC-7 的 20 张标注集与 AC-8 的 30 篇人工判定需人工补入，工具�
 - **离线测试进 CI**：GitHub Actions 在 ubuntu + macOS 的 Python 3.12 上跑全量；macOS 装 `ocrmac`，ubuntu 不装以验证降级。测试数从 135 增至 185。
 - **批量脚本随仓库分发**：`run_batch.py` / `backfill_ocr.py` 从被 gitignore 的 `data/` 移入 `tools/`，带 `--help` 与参数说明；新 clone 直接可用。
 - **tempfile 残留根因修复**：测试临时目录显式钉在 `.test-tmp`，`Config` 与 `tests` 职责边界写清，删除 `.gitignore` 的 `/????????` 兜底。
+- **分类建议可以补跑了**：`tools/classify_run.py` 给已落盘素材批量补 LLM 分类建议，只写 `system_suggest_*`、不碰人工复核字段；没配 key 时报错退出，不写空建议。抽检工具加 `--include-pending`，建议在人工复核前也能先测准确率。
+- **标注集改为本地私有**：OCR 标注图与校对文本放 `data/audit/ocr/`，仓库只留测量方法与规范。参考文本必须与 OCR 独立产生，避免自证。
 
 ### 移除
 

@@ -271,6 +271,18 @@ xhs-likes-pipeline/
 ```bash
 python3 tools/run_batch.py --help          # 不开 HTTP 服务，把队列跑到空
 python3 tools/backfill_ocr.py --help       # 给已落盘笔记补 OCR，不访问站点
+python3 tools/classify_run.py --help       # 给已落盘笔记补 LLM 分类建议
+```
+
+分类建议要配 LLM 才能跑：设 `PIPE_LLM_BASE_URL` / `PIPE_LLM_API_KEY` /
+`PIPE_LLM_MODEL` 三个环境变量，或在 `data/state/config.json` 写 `llm` 段。
+没配时脚本直接报错退出，不会写空建议。建议只写 `system_suggest_*`，
+人工复核字段一律不动：
+
+```bash
+python3 tools/classify_run.py --dry-run    # 先看会处理哪些，不请求
+python3 tools/classify_run.py --limit 30   # 先跑 30 篇看效果
+python3 tools/classify_run.py              # 全量；已写过建议的默认跳过
 ```
 
 ## 已知限制
