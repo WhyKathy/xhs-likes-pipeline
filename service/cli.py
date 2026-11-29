@@ -38,7 +38,7 @@ def _banner(cfg: Config, port: int) -> None:
     print(f"  数据目录  {cfg.data_dir}")
     print(f"  配对 token 已写入 {cfg.runtime_file}")
     print()
-    print("  下一步：浏览器装好油猴脚本后打开小红书「赞过」页，脚本会自动配对。")
+    print("  下一步：另开一个终端跑 python3 -m service capture，浏览器会自己打开赞过页。")
     print("  手动排查： curl -s http://127.0.0.1:%d/ping" % port)
     print("  Ctrl-C 停止")
     print()
@@ -87,7 +87,7 @@ def cmd_serve(args) -> int:
 
     port = pick_port(preferred=args.port)
     httpd = create_server(cfg, queue, args.host, port, verbose=args.verbose)
-    # 端口确定后写一次；脚本靠这个文件里的 token 配对，写晚了也没关系，
+    # 端口确定后写一次；采集端靠这个文件里的 token 配对，写晚了也没关系，
     # 因为 /ping 本身就会返回 token。
     save_port(cfg, port)
     serve_in_thread(httpd)
@@ -301,8 +301,8 @@ def cmd_probe(args) -> int:
     print(f"token      {token[:12] + '…' if len(token) > 12 else (token or '（缺失）')}")
     if not token:
         print(
-            "\n缺 xsec_token。这是「赞过列表卡片 href」的常见形态（详见 prd §5.3 F2），\n"
-            "后端不能自己补，必须由脚本从接口响应里旁听出来。"
+            "\n缺 xsec_token。这是「赞过列表卡片 href」的常见形态——token 只在页面\n"
+            "自己发出的接口响应里，后端无法自己补出来。"
         )
         return 1
 
@@ -356,8 +356,8 @@ def cmd_probe(args) -> int:
 def cmd_capture(args) -> int:
     """开一个真实 Chrome，扫码登录后自动进赞过页往下采集。
 
-    与油猴脚本是同一条取数路径（旁听页面自己的响应），只是不用装扩展。
-    登录态存在 data/browser-profile/，只能由用户自己扫码建立。
+    只读页面自己发出的响应，不构造业务请求、不复现签名。
+    登录态存在 data/browser-profile/，只能由用户自己扫码建立，之后的会话复用。
     """
     from .browser import Capturer
 

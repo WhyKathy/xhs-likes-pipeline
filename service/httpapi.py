@@ -1,8 +1,8 @@
 """本地 HTTP 接口（纯标准库）。
 
 刻意不开 CORS：`/ping` 会返回配对 token，如果允许跨域读取，任何网页只要知道
-端口号就能拿到 token 再把数据 POST 进来。油猴的 GM_xmlhttpRequest 由扩展发起，
-不受同源策略限制、能读响应体，因此不需要 CORS 也能正常配对。
+端口号就能拿到 token 再把数据 POST 进来。采集端是本地 Python 进程（请求不经过
+浏览器同源策略），本来也不需要 CORS。
 """
 
 from __future__ import annotations
@@ -46,7 +46,7 @@ class Handler(BaseHTTPRequestHandler):
     def _authed(self) -> bool:
         tok = self.headers.get("X-Pipe-Token") or ""
         if not self.cfg.token or tok != self.cfg.token:
-            self._json(401, {"error": "token 无效", "hint": "重新打开赞过页让脚本重新配对"})
+            self._json(401, {"error": "token 无效", "hint": "重新运行 capture 让它重新配对"})
             return False
         return True
 
