@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
+import time
 from contextlib import contextmanager
 from pathlib import Path
 
@@ -62,6 +63,7 @@ class Queue:
                     comments    TEXT NOT NULL DEFAULT '[]',
                     status      TEXT NOT NULL DEFAULT 'queued',
                     attempts    INTEGER NOT NULL DEFAULT 0,
+                    claimed_at  REAL NOT NULL DEFAULT 0,
                     last_error  TEXT NOT NULL DEFAULT '',
                     shuffle_key REAL NOT NULL DEFAULT 0,
                     created_at  TEXT NOT NULL,
@@ -81,6 +83,11 @@ class Queue:
             # 全是默认值 0，等于整队存量仍然按老顺序排在最前面，打乱只对新入库生效。
             if "shuffle_key" not in cols:
                 c.execute("ALTER TABLE jobs ADD COLUMN shuffle_key REAL NOT NULL DEFAULT 0")
+            # 老库升级：加 claimed_at。存量 processing 行没有认领时刻，保留 0；
+            # 它们必然是旧进程中断留下的（单消费者，新进程启动时不可能有别人
+            # 正在处理），reclaim_stale 会把 claimed_at=0 一并回收。
+            if "claimed_at" not in cols:
+                c.execute("ALTER TABLE jobs ADD COLUMN claimed_at REAL NOT NULL DEFAULT 0")
             c.execute(f"UPDATE jobs SET shuffle_key = {_RAND_SQL} WHERE shuffle_key <= 0")
             # 索引必须建在加列之后：老库第一次升级时这一列还不存在
             c.execute("CREATE INDEX IF NOT EXISTS idx_jobs_pick ON jobs(status, shuffle_key)")
@@ -153,8 +160,8 @@ class Queue:
             if row is None:
                 return None
             c.execute(
-                "UPDATE jobs SET status='processing', updated_at=? WHERE note_id=?",
-                (store.now_iso(), row["note_id"]),
+                "UPDATE jobs SET status='processing', claimed_at=?, updated_at=? WHERE note_id=?",
+                (time.time(), store.now_iso(), row["note_id"]),
             )
             d = dict(row)
             d["status"] = "processing"
@@ -167,6 +174,38 @@ class Queue:
 
     def fail(self, note_id: str, error: str, attempts: int, dead: bool = False) -> None:
         self._update(note_id, "dead" if dead else "failed", attempts, error[:500])
+
+    def reclaim_stale(self, max_age_s: float = 900.0, now: float | None = None) -> int:
+        """启动时把超时的 processing 放回 queued，返回回收条数。
+
+        为什么要做：消费进程被 kill -9 / 断电 / 休眠打断时，正在处理那条永远
+        停在 processing。stats 看着像卡死，实际要靠手工 SQL 或 requeue 才能
+        恢复。认领时记 claimed_at（epoch 秒），启动时扫描超过 max_age_s 的
+        作业放回队列——attempts 不增，因为这次中断不算一次业务失败。
+
+        claimed_at=0 的老库存量行一并回收：单消费者前提下，新进程启动时
+        不可能还有别的进程正在处理它，只能是上次中断的残留。
+
+        换随机键的理由同 requeue：留着旧键，回收的那条很可能又排到队头，
+        等于把刚才中断的访问立刻重来一遍。
+        """
+        cutoff = (time.time() if now is None else now) - max_age_s
+        with self._conn() as c:
+            rows = c.execute(
+                "SELECT note_id FROM jobs WHERE status='processing'"
+                " AND (claimed_at=0 OR claimed_at < ?)",
+                (cutoff,),
+            ).fetchall()
+            if not rows:
+                return 0
+            stamp = store.now_iso()
+            for r in rows:
+                c.execute(
+                    f"UPDATE jobs SET status='queued', shuffle_key={_RAND_SQL},"
+                    " claimed_at=0, last_error='', updated_at=? WHERE note_id=?",
+                    (stamp, r["note_id"]),
+                )
+            return len(rows)
 
     def requeue(self, note_id: str, error: str, attempts: int) -> None:
         """软失败（可重试）：放回队列，等下一轮。

@@ -375,6 +375,13 @@ class WorkerThread(threading.Thread):
 
     def run(self) -> None:
         self._log("[worker] 启动，串行消费队列")
+        try:
+            n = self.pipeline.queue.reclaim_stale()
+            if n:
+                self._log(f"[worker] 回收 {n} 条中断残留的 processing 作业（attempts 未增）")
+        except Exception as e:
+            # 回收失败不该挡住整个消费者；残留仍可手工 revive/requeue。
+            self._log(f"[worker] 回收 processing 残留失败: {e!r}")
         while not self._stop.is_set():
             try:
                 did = self.pipeline.run_once()
