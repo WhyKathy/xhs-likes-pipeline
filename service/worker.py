@@ -18,6 +18,25 @@ from .config import Config
 from .queue import Queue
 
 
+def session_stop_notice(
+    processed: int, stats: dict, elapsed: float, budget: float
+) -> str:
+    """会话预算到点时的续跑提示：数、剩余、冷却、可复制命令。
+
+    为什么要给全这四样：只说"到点了"等于把判断成本转嫁给用户——他得自己去
+    `stats` 看剩多少、回忆该歇多久、想起来用哪条命令续。806 条跑了三轮，
+    每轮都要人工做这三件事（#6）。
+    """
+    remaining = stats.get("queued", 0) + stats.get("processing", 0)
+    lines = [
+        f"本轮完成 {processed} 条，已跑 {elapsed:.0f} 分钟，达到单次会话上限 {budget:g} 分钟，停止消费。",
+        f"队列剩余 {remaining} 条（queued {stats.get('queued', 0)} / processing {stats.get('processing', 0)}）。",
+        "建议冷却 30 分钟再续；不要硬扛，账号是唯一不可替换的资源。",
+        "续跑命令：python3 -m service serve",
+    ]
+    return "\n".join(lines)
+
+
 class PermanentFailure(Exception):
     """重试无意义的失败（无 token、缺正文结构）。直接记 invalid。"""
 
@@ -398,10 +417,13 @@ class WorkerThread(threading.Thread):
                 self.processed += 1
                 budget = pacing.session_budget_minutes()
                 if budget and pacing.elapsed_minutes() >= budget:
-                    self._log(
-                        f"[worker] 已跑 {pacing.elapsed_minutes():.0f} 分钟，达到单次会话上限 "
-                        f"{budget:g} 分钟，停止消费。歇一会再启动即可续。"
+                    notice = session_stop_notice(
+                        self.processed,
+                        self.pipeline.queue.stats(),
+                        pacing.elapsed_minutes(),
+                        budget,
                     )
+                    self._log("[worker] 会话到点，停止消费。\n" + notice)
                     self._stop.set()
                     return
                 continue

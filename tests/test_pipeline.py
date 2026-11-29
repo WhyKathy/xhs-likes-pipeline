@@ -14,10 +14,10 @@ from unittest import mock
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from tests import tmpdir  # noqa: E402
-from service import detail, downloader, ocr, store  # noqa: E402
+from service import detail, downloader, ocr, pacing, store  # noqa: E402
 from service.config import Config  # noqa: E402
 from service.queue import Queue  # noqa: E402
-from service.worker import Pipeline, token_of  # noqa: E402
+from service.worker import Pipeline, session_stop_notice, token_of  # noqa: E402
 
 FIX = Path(__file__).parent / "fixtures"
 IMG_ID = "65f0a1c2d3e4f5a6b7c8d9e0"
@@ -329,6 +329,37 @@ class TestTokenHelpers(unittest.TestCase):
         self.assertEqual(token_of(url_for(IMG_ID, "T1")), "T1")
         self.assertEqual(token_of("https://x/explore/abc"), "")
         self.assertEqual(token_of("not a url"), "")
+
+
+class TestSessionStopNotice(unittest.TestCase):
+    def test_notice_has_all_four_parts(self):
+        text = session_stop_notice(17, {"queued": 8, "processing": 1}, 25.4, 25)
+        self.assertIn("完成 17 条", text)
+        self.assertIn("剩余 9 条", text)
+        self.assertIn("冷却 30 分钟", text)
+        self.assertIn("python3 -m service serve", text)
+        self.assertIn("25 分钟", text)
+
+    def test_notice_zero_remaining(self):
+        text = session_stop_notice(5, {"queued": 0, "processing": 0}, 25, 25)
+        self.assertIn("剩余 0 条", text)
+
+    def test_worker_logs_notice_on_budget(self):
+        from service.worker import WorkerThread
+
+        cfg = Config(tmpdir()).ensure()
+        q = Queue(cfg.queue_db)
+        logs: list[str] = []
+        pipe = Pipeline(cfg, q, log=logs.append)
+        # patch run_once 让它完成一条，patch pacing 让预算到点
+        w = WorkerThread(pipe, log=logs.append)
+        with mock.patch.object(pipe, "run_once", return_value=True), \
+             mock.patch.object(pacing, "session_budget_minutes", return_value=25), \
+             mock.patch.object(pacing, "elapsed_minutes", return_value=26):
+            w.run()
+        joined = "\n".join(logs)
+        self.assertIn("会话到点", joined)
+        self.assertIn("python3 -m service serve", joined)
 
 
 if __name__ == "__main__":
