@@ -37,6 +37,7 @@ class Config:
         self.raw_dir = self.data_dir / "raw"
         self.state_dir = self.data_dir / "state"
         self.queue_db = self.state_dir / "queue.sqlite"
+        self.library_db = self.state_dir / "library.sqlite"
         self.runtime_file = self.state_dir / "runtime.json"
         self.token = ""
 

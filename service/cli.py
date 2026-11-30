@@ -9,6 +9,8 @@
     python -m service reparse    # 用存档 HTML 重新解析（改了解析规则后回填）
     python -m service probe URL  # 匿名抓一条笔记，诊断卡在哪一步（不写数据）
     python -m service capture    # 开浏览器扫码登录，自动采集赞过页
+    python -m service db import  # 把 data/raw 导入源数据库（可重复执行）
+    python -m service db show ID # 看单篇原文与字段
 """
 
 from __future__ import annotations
@@ -20,7 +22,7 @@ import sys
 import threading
 from pathlib import Path
 
-from . import __version__, classifier, detail, ocr, store
+from . import __version__, classifier, detail, library, ocr, store
 from .config import APP_ID, Config, load_or_create_token, pick_port, save_port
 from .httpapi import create_server, serve_in_thread
 from .queue import Queue
@@ -375,6 +377,142 @@ def cmd_capture(args) -> int:
     return cap.run()
 
 
+# ---------------------------------------------------------------- db
+
+
+def _open_lib(cfg: Config):
+    """只读打开库；不存在时给一句能照做的提示，而不是抛栈。"""
+    try:
+        return library.open_db(cfg.library_db, readonly=True)
+    except FileNotFoundError as e:
+        print(f"✗ {e}")
+        return None
+
+
+def cmd_db_import(args) -> int:
+    cfg = Config().ensure()
+    st = library.import_notes(
+        cfg.raw_dir, cfg.library_db, rebuild=args.rebuild, log=_log if not args.quiet else None
+    )
+    print(
+        f"扫描 {st['scanned']} 条｜导入 {st['imported']}｜未变跳过 {st['skipped']}｜"
+        f"排除 {st['excluded']}（非 ok/partial）"
+    )
+    print(f"库内共 {st['total']} 条 → {cfg.library_db}")
+    return 0
+
+
+def cmd_db_show(args) -> int:
+    cfg = Config().ensure()
+    conn = _open_lib(cfg)
+    if conn is None:
+        return 2
+    try:
+        row = library.show(conn, args.note_id.strip().lower())
+    finally:
+        conn.close()
+    if row is None:
+        print(f"✗ 库里没有 {args.note_id}")
+        print("  确认 note_id 完整（24 位），或用 db search 找")
+        return 1
+
+    print(f"{row['note_id']}  {row['title']}")
+    print(f"  作者 {row['author'] or '—'}｜类型 {row['note_type'] or '—'}")
+    print(f"  采集 {row['capture_time'] or '—'}｜发布 {row['publish_time'] or '—'}")
+    further = "是" if row["need_further_process"] else "否"
+    print(f"  状态 {row['source_status']}｜复核 {row['review_status']}｜需进一步处理 {further}")
+    sug = row["suggest_category"] or "—"
+    conf = row["suggest_confidence"] or "—"
+    print(f"  分类 建议 {sug}（{conf}）→ 人工 {row['final_category'] or '—'}")
+    if row["tags"]:
+        print(f"  话题 {' / '.join(row['tags'])}")
+    if row["topics"]:
+        print(f"  主题 {' 、 '.join(row['topics'])}")
+    print(
+        f"  互动 赞 {row['like_count']}｜藏 {row['collect_count']}｜评 {row['comment_count']}"
+        f"｜图 {row['image_count']}"
+    )
+    print(f"  媒体 {len(row['media'])} 个文件，目录 {row['media_dir']}")
+    print(f"  来源 {row['source_url'] or '—'}")
+
+    def dump(label: str, text: str | None, full: bool) -> None:
+        if not text:
+            print(f"\n{label}：（空）")
+            return
+        body = text if full else text[:400]
+        print(f"\n{label}（{len(text)} 字）")
+        print(body + ("" if full or len(text) <= 400 else "\n…（用 --full 看全文）"))
+
+    dump("正文", row["raw_text"], args.full)
+    dump("OCR", row["ocr_text"], args.full)
+    dump("评论", row["comments_text"], args.full)
+    return 0
+
+
+def cmd_db_search(args) -> int:
+    cfg = Config().ensure()
+    conn = _open_lib(cfg)
+    if conn is None:
+        return 2
+    try:
+        rows = library.search(conn, args.keyword, limit=args.limit)
+    finally:
+        conn.close()
+    if not rows:
+        print(f"没有命中「{args.keyword}」。")
+        return 0
+    mode = "全文索引" if len(args.keyword.strip()) >= 3 else "LIKE 全表扫（关键词不足 3 字）"
+    print(f"命中 {len(rows)} 条（{mode}）：\n")
+    for r in rows:
+        print(f"{r['note_id']}  {r['title'][:48]}")
+        print(f"  {r['final_category'] or '—'}｜{r['capture_time'] or '—'}")
+        if r["snippet"]:
+            print(f"  {r['snippet']}")
+    return 0
+
+
+def cmd_db_sql(args) -> int:
+    cfg = Config().ensure()
+    conn = _open_lib(cfg)
+    if conn is None:
+        return 2
+    try:
+        cols, rows = library.run_sql(conn, args.sql, limit=args.limit)
+    except FileNotFoundError as e:
+        print(f"✗ {e}")
+        return 2
+    except ValueError as e:
+        print(f"✗ {e}")
+        return 2
+    except Exception as e:  # sqlite3.OperationalError：查询本身写错了
+        print(f"✗ SQL 执行失败：{e}")
+        return 2
+    finally:
+        conn.close()
+    if not rows:
+        print("（0 行）")
+        return 0
+    print(" | ".join(cols))
+    print("-+-".join("-" * min(len(c), 24) for c in cols))
+    for r in rows:
+        print(" | ".join(str(r[c])[:60].replace("\n", " ") for c in cols))
+    print(f"\n共 {len(rows)} 行（上限 {args.limit}）")
+    return 0
+
+
+def cmd_db_stats(args) -> int:
+    cfg = Config().ensure()
+    conn = _open_lib(cfg)
+    if conn is None:
+        return 2
+    try:
+        st = library.stats(conn)
+    finally:
+        conn.close()
+    print(json.dumps(st, ensure_ascii=False, indent=2))
+    return 0
+
+
 # ---------------------------------------------------------------- 入口
 
 
@@ -438,6 +576,32 @@ def main(argv: list[str] | None = None) -> int:
     cp.add_argument("--idle", type=int, default=3, help="连续多少轮没有新条目算到底")
     cp.add_argument("--keep-open", action="store_true", help="结束时保留浏览器窗口，便于人工核对")
     cp.set_defaults(func=cmd_capture)
+
+    db = sub.add_parser("db", help="源数据库：导入与查询")
+    dbs = db.add_subparsers(dest="db_cmd", required=True)
+
+    dbi = dbs.add_parser("import", help="把 data/raw 导入库（可重复执行，幂等）")
+    dbi.add_argument("--rebuild", action="store_true", help="清空后整库重建")
+    dbi.add_argument("-q", "--quiet", action="store_true", help="不打印提交进度")
+    dbi.set_defaults(func=cmd_db_import)
+
+    dbh = dbs.add_parser("show", help="看单篇原文与字段")
+    dbh.add_argument("note_id")
+    dbh.add_argument("--full", action="store_true", help="输出正文 / OCR / 评论全文")
+    dbh.set_defaults(func=cmd_db_show)
+
+    dbsr = dbs.add_parser("search", help="关键词检索（≥3 字走全文索引，<3 字走 LIKE）")
+    dbsr.add_argument("keyword")
+    dbsr.add_argument("--limit", type=int, default=20)
+    dbsr.set_defaults(func=cmd_db_search)
+
+    dbsq = dbs.add_parser("sql", help="只读 SQL 查询")
+    dbsq.add_argument("sql")
+    dbsq.add_argument("--limit", type=int, default=50)
+    dbsq.set_defaults(func=cmd_db_sql)
+
+    dbsst = dbs.add_parser("stats", help="库统计")
+    dbsst.set_defaults(func=cmd_db_stats)
 
     args = p.parse_args(argv)
     if not getattr(args, "cmd", None):
