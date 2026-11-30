@@ -118,8 +118,9 @@ def main(argv: list[str] | None = None) -> int:
     cfg = classifier.load_config(args.data_dir / "state")
     if not cfg.configured:
         print(
-            "[classify] 未配置 LLM：设 PIPE_LLM_BASE_URL / PIPE_LLM_API_KEY / "
-            "PIPE_LLM_MODEL，或在 data/state/config.json 写 llm 段。"
+            "[classify] 未配置 LLM：默认 chatgpt 模式，先跑 python3 -m service llm login "
+            "并用 llm models 选模型；改用 key 则设 PIPE_LLM_MODE=api 再配 "
+            "PIPE_LLM_BASE_URL / PIPE_LLM_API_KEY / PIPE_LLM_MODEL。"
             "不写空建议、不假装成功。",
             file=sys.stderr,
         )

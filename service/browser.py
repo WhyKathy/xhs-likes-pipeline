@@ -287,17 +287,34 @@ class BrowserFetch:
         from playwright.sync_api import sync_playwright
 
         self.profile_dir.mkdir(parents=True, exist_ok=True)
-        self._pw = sync_playwright().start()
-        self._ctx = self._pw.chromium.launch_persistent_context(
-            str(self.profile_dir),
-            channel="chrome",
-            headless=self.headless,
-            viewport={"width": 1280, "height": 900},
-            args=["--disable-blink-features=AutomationControlled"],
-        )
-        self._page = self._ctx.pages[0] if self._ctx.pages else self._ctx.new_page()
-        self._page.goto(HOME, wait_until="domcontentloaded")
-        self._page.wait_for_timeout(1200)
+        # capture 与 worker 共用同一个 Chrome profile。新点赞进来时 batch 会
+        # 立刻落队列，worker 可能在 capture 还没关窗时抢先启动浏览器，Chrome
+        # 会把第二个进程并进已有会话并直接退出，抛 TargetClosedError。
+        # 不能让一个批次因此全军覆没：关掉残留上下文，等窗口退出再重试。
+        for attempt in range(3):
+            try:
+                self._pw = sync_playwright().start()
+                self._ctx = self._pw.chromium.launch_persistent_context(
+                    str(self.profile_dir),
+                    channel="chrome",
+                    headless=self.headless,
+                    viewport={"width": 1280, "height": 900},
+                    args=["--disable-blink-features=AutomationControlled"],
+                )
+                self._page = self._ctx.pages[0] if self._ctx.pages else self._ctx.new_page()
+                self._page.goto(HOME, wait_until="domcontentloaded")
+                self._page.wait_for_timeout(1200)
+                break
+            except Exception:
+                self.close()
+                if attempt == 2:
+                    raise
+                self.log(
+                    f"[fetch] 浏览器启动冲突（第 {attempt + 1}/3 次），"
+                    "可能是采集窗口还没关，5 秒后重试"
+                )
+                time.sleep(5)
+
         uid = wait_for_login(self._page, self.log)
         if not uid:
             raise RuntimeError("浏览器未登录，无法抓取详情页")

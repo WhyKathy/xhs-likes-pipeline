@@ -94,8 +94,14 @@ class CredTest(unittest.TestCase):
 
 
 class ConfigTest(unittest.TestCase):
-    def test_default_mode_is_api(self):
+    def test_default_mode_is_chatgpt(self):
         cfg = classifier.LLMConfig(base_url="http://x", api_key="k")
+        self.assertEqual(cfg.mode, "chatgpt")
+        self.assertFalse(cfg.configured)
+        self.assertEqual(cfg.model, "")
+
+    def test_api_mode_explicit(self):
+        cfg = classifier.LLMConfig(base_url="http://x", api_key="k", mode="api")
         self.assertEqual(cfg.mode, "api")
         self.assertTrue(cfg.configured)
         self.assertEqual(cfg.model, "gpt-4o-mini")
@@ -186,7 +192,7 @@ class ChatTest(unittest.TestCase):
         self.assertEqual(fake.call_args.args[:3], ("sys", "user", "gpt-6.2-sol"))
 
     def test_api_mode_unchanged(self):
-        cfg = classifier.LLMConfig(base_url="http://x/v1", api_key="SECRET", model="m")
+        cfg = classifier.LLMConfig(base_url="http://x/v1", api_key="SECRET", model="m", mode="api")
         seen = []
 
         class R:

@@ -36,10 +36,10 @@ class LLMConfig:
     """两种模式：api（自配兼容端点 + key）/ chatgpt（官方会员 OAuth）。"""
 
     def __init__(self, base_url: str = "", api_key: str = "", model: str = "",
-                 mode: str = "api", state_dir: Path | None = None):
+                 mode: str = "chatgpt", state_dir: Path | None = None):
         self.base_url = (base_url or "").rstrip("/")
         self.api_key = api_key or ""
-        self.mode = mode if mode in ("api", "chatgpt") else "api"
+        self.mode = mode if mode in ("api", "chatgpt") else "chatgpt"
         self.state_dir = Path(state_dir) if state_dir else None
         self.model = model or ("" if self.mode == "chatgpt" else DEFAULT_MODEL)
 
@@ -69,7 +69,7 @@ def load_config(state_dir: Path) -> LLMConfig:
         base_url=os.environ.get("PIPE_LLM_BASE_URL") or llm.get("base_url") or "",
         api_key=os.environ.get("PIPE_LLM_API_KEY") or llm.get("api_key") or "",
         model=os.environ.get("PIPE_LLM_MODEL") or llm.get("model") or "",
-        mode=os.environ.get("PIPE_LLM_MODE") or llm.get("mode") or "api",
+        mode=os.environ.get("PIPE_LLM_MODE") or llm.get("mode") or "chatgpt",
         state_dir=Path(state_dir),
     )
 
