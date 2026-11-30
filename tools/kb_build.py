@@ -1,11 +1,15 @@
 #!/usr/bin/env python3
-"""知识库构建流水线：选类 → 分包 → 校验。
+"""知识库构建流水线：选类 → 分包 → 骨架 → 校验。
 
-三个阶段解耦，任何一步都可单独重跑：
+四个阶段解耦，任何一步都可单独重跑：
 
-  select  扫描已复核素材，生成大类选择清单（CSV），由人勾选入库与否
-  plan    读选择清单，按主题映射把素材打成输入包（超阈值自动分片）
-  check   校验汇总产物对输入包的覆盖率与溯源字段
+  select    读源数据库，生成大类选择清单（CSV），由人勾选入库与否
+  plan      读选择清单，按主题映射把素材打成输入包（超阈值自动分片）
+  scaffold  按计划为每个主题生成 md 骨架
+  check     校验汇总产物对输入包的覆盖率与溯源字段
+
+数据源是 data/state/library.sqlite，不再扫 data/raw/：字段筛选与统计在库里一句 SQL
+就够，扫目录要读 806 个 JSON。库里还没有东西时先跑 python3 -m service db import。
 
 主题划分不靠关键词猜测，只认 data/derived/topic_map.json 的显式映射。
 """
@@ -14,14 +18,21 @@ from __future__ import annotations
 import argparse
 import csv
 import json
+import os
 import re
 import sys
 from collections import defaultdict
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-RAW = ROOT / "data" / "raw"
-OUT = ROOT / "data" / "derived"
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from service import library  # noqa: E402
+
+DATA = Path(os.environ.get("PIPE_DATA_DIR") or ROOT / "data").resolve()
+DB = DATA / "state" / "library.sqlite"
+OUT = DATA / "derived"
 SELECT_CSV = OUT / "selection.csv"
 TOPIC_MAP = OUT / "topic_map.json"
 PLAN = OUT / "plan.json"
@@ -30,28 +41,44 @@ PACKS = OUT / "packs"
 TAG_RE = re.compile(r"#\S+?\[话题\]")
 CHUNK_BYTES = 60_000  # 单个输入包上限，超过则分片
 
+# 库的列名比 meta 字段短（final_category / suggest_category）。下游一律用 meta
+# 的名字，这里做一次别名映射——否则每个读取点都要记住两套名字。
+META_ALIAS = {
+    "human_final_category": "final_category",
+    "system_suggest_category": "suggest_category",
+    "system_suggest_confidence": "suggest_confidence",
+    "author_nickname": "author",
+}
 
-def confirmed() -> list[dict]:
-    """只取已确认素材，附带正文。"""
-    out = []
-    for d in sorted(RAW.glob("note_*")):
-        p = d / "meta.json"
-        if not p.exists():
-            continue
-        m = json.loads(p.read_text(encoding="utf-8"))
-        if m.get("review_status") != "confirmed":
-            continue
-        parts = []
-        for f in ("raw_text.md", "ocr_text.md"):
-            q = d / f
-            if q.exists():
-                t = TAG_RE.sub("", q.read_text(encoding="utf-8")).strip()
+
+def confirmed(db_path: Path | None = None) -> list[dict]:
+    """取已确认素材，自带拼好的正文。"""
+    db = Path(db_path or DB)
+    if not db.exists():
+        raise SystemExit(f"缺少源数据库：{db}\n先跑： python3 -m service db import")
+    conn = library.open_db(db, readonly=True)
+    try:
+        tags: dict[str, list[str]] = {}
+        for r in conn.execute("SELECT note_id, tag FROM tags ORDER BY note_id, tag"):
+            tags.setdefault(r[0], []).append(r[1])
+        out = []
+        for r in conn.execute(
+            "SELECT * FROM notes WHERE review_status = 'confirmed' ORDER BY note_id"
+        ):
+            d = dict(r)
+            for alias, col in META_ALIAS.items():
+                d[alias] = d.get(col) or ""
+            parts = []
+            for key in ("raw_text", "ocr_text"):
+                t = TAG_RE.sub("", (d.get(key) or "")).strip()
                 if t:
                     parts.append(t)
-        m["_text"] = "\n\n".join(parts)
-        m["_dir"] = d
-        out.append(m)
-    return out
+            d["_text"] = "\n\n".join(parts)
+            d["tags"] = tags.get(d["note_id"], [])
+            out.append(d)
+        return out
+    finally:
+        conn.close()
 
 
 def load_topic_map() -> dict:
@@ -103,15 +130,25 @@ def cmd_select(args) -> int:
     return 0
 
 
-def read_selection() -> dict[str, str]:
-    if not SELECT_CSV.exists():
-        raise SystemExit(f"缺少选择清单：{SELECT_CSV}")
-    out = {}
-    with SELECT_CSV.open(encoding="utf-8-sig") as f:
+def read_selection(path: Path | None = None) -> dict[str, str]:
+    """读勾选结果，只返回标了「是」的大类。
+
+    「否」和空值都不进计划。早期版本把两种标记都收进字典，下游用 `in` 判断
+    是否选中，于是「否」的行照样被汇总——等于勾了没用。
+    """
+    p = Path(path or SELECT_CSV)
+    if not p.exists():
+        raise SystemExit(f"缺少选择清单：{p}")
+    out: dict[str, str] = {}
+    with p.open(encoding="utf-8-sig") as f:
         for r in csv.DictReader(f):
-            flag = (r.get("入库") or "").strip()
-            if flag in ("是", "否"):
-                out[(r.get("大类") or "").strip()] = (r.get("目标目录") or "").strip()
+            cat = (r.get("大类") or "").strip()
+            if not cat:
+                continue
+            if (r.get("入库") or "").strip() != "是":
+                continue
+            target = (r.get("目标目录") or "").strip()
+            out[cat] = target or cat
     return out
 
 
@@ -151,11 +188,27 @@ def slug(topic: str) -> str:
     return re.sub(r"\s+", "_", topic.strip())
 
 
+def item_cost(m: dict) -> int:
+    """单条在包里的实际占用。
+
+    只按正文长度装填会超限：包内每条还有 `## [note_id] 标题`、`tags:`、
+    空行这几项固定开销，806 条累积起来是几万字符。实测只算正文时包到过
+    62025 字符，超过 60K 上限。
+    """
+    return (
+        len(m.get("_text") or "")
+        + len(m.get("note_id", ""))
+        + len((m.get("title") or "").strip())
+        + sum(len(t) for t in (m.get("tags") or [])[:6])
+        + 24
+    )
+
+
 def chunk_items(ms: list[dict], limit: int) -> list[list[dict]]:
-    """按字符数贪心装填；单条超限时自己成一片（不再切正文）。"""
+    """按实际占用贪心装填；单条超限时自己成一片（不再切正文）。"""
     chunks, cur, size = [], [], 0
     for m in ms:
-        n = len(m["_text"]) or 1
+        n = item_cost(m) or 1
         if cur and size + n > limit:
             chunks.append(cur)
             cur, size = [], 0
@@ -202,12 +255,17 @@ def cmd_plan(args) -> int:
         for p in PACKS.rglob("*.md"):
             p.unlink()
     plan = {"generated_from": len(keep), "targets": {}, "packs": []}
+    oversized: list[tuple[str, int, str, str]] = []
 
     for (cat, topic), ms in sorted(grouped.items()):
         ms.sort(key=lambda m: m.get("note_id", ""))
         total_bytes = sum(len(m["_text"]) for m in ms)
         chunks = chunk_items(ms, CHUNK_BYTES)
         for i, chunk in enumerate(chunks, 1):
+            if len(chunk) == 1 and item_cost(chunk[0]) > CHUNK_BYTES:
+                oversized.append(
+                    (chunk[0].get("note_id", ""), len(chunk[0].get("_text") or ""), cat, topic)
+                )
             name = f"{cat}__{slug(topic)}__{i:02d}.md"
             write_pack(PACKS / name, cat, topic, chunk, i, len(chunks))
             plan["packs"].append({
@@ -233,6 +291,10 @@ def cmd_plan(args) -> int:
         tb = sum(t["bytes"] for t in v["topics"])
         print(f"  {cat:16s} {len(v['topics']):2d} 个主题  {tb/1024:7.1f} KB  → {v['dir']}")
     print(f"[kb] 输入包 {len(plan['packs'])} 个：{PACKS}")
+    if oversized:
+        print(f"[kb] 单条超 60K 字符、独占一片（{len(oversized)} 条，不切正文）：")
+        for nid, n, cat, topic in oversized:
+            print(f"   {nid}  {n} 字符  {cat}/{topic}")
     print(f"[kb] 计划：{PLAN}")
     return 0
 
