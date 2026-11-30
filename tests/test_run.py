@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import io
 import json
 import sqlite3
 import sys
@@ -16,7 +17,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
 from tests import tmpdir  # noqa: E402
-from service import classifier, compose, pipeline, selection  # noqa: E402
+from service import classifier, compose, pipeline, selection, term  # noqa: E402
 from tools import kb_build  # noqa: E402
 
 IDS = ["a" * 24, "b" * 24]
@@ -208,6 +209,55 @@ class SelectionTest(unittest.TestCase):
         selection.apply_choice(loaded, {r["大类"] for r in loaded}, True)
         selection.save(p, loaded)
         self.assertEqual(selection.selected(selection.load(p)), {"A", "B"})
+
+
+class PipelineOutputTest(unittest.TestCase):
+    """干跑也要把六步跑到哪打清楚，且 TTY 与否不影响步骤信息。"""
+
+    def _vault(self) -> Path:
+        p = Path(tmpdir()) / "vault"
+        p.mkdir()
+        return p
+
+    def _report(self, tty: bool = True) -> tuple[term.Reporter, io.StringIO]:
+        buf = io.StringIO()
+        fake = term.Reporter(buf, color=False, unicode=True)
+        return fake, buf
+
+    def test_dry_run_prints_all_six_steps(self):
+        from unittest.mock import Mock
+        report, buf = self._report()
+        cfg = Mock()
+        cfg.state_dir = Path(tmpdir())
+        cfg.library_db = Path(tmpdir()) / "none.sqlite"
+        cfg.data_dir = Path(tmpdir())
+        with patch.object(pipeline.config, "Config", return_value=cfg), \
+                patch.object(pipeline.classifier, "load_config", return_value=None), \
+                patch.object(pipeline, "_run_cmd"), \
+                patch.object(pipeline, "_count_pending", return_value=0):
+            res = pipeline.run_all(self._vault(), dry_run=True, reporter=report)
+        out = buf.getvalue()
+        self.assertEqual(res["steps"], [0, 1, 2, 3])
+        for i, label in enumerate(pipeline.STEPS.values(), 1):
+            self.assertIn(f"[{i}/6] {label}", out)
+        self.assertIn("预演完成：4/6 步", out)
+        self.assertIn("进行中", out)
+        self.assertIn("✓", out)
+
+    def test_skip_reports_reason(self):
+        from unittest.mock import Mock
+        report, buf = self._report()
+        cfg = Mock()
+        cfg.state_dir = Path(tmpdir())
+        cfg.library_db = Path(tmpdir()) / "none.sqlite"
+        cfg.data_dir = Path(tmpdir())
+        with patch.object(pipeline.config, "Config", return_value=cfg), \
+                patch.object(pipeline.classifier, "load_config", return_value=None), \
+                patch.object(pipeline, "_run_cmd"):
+            pipeline.run_all(self._vault(), dry_run=True, from_step=3, reporter=report)
+        out = buf.getvalue()
+        self.assertIn("跳过：--from 3", out)
+        self.assertIn("预演完成：1/6 步", out)
 
 
 if __name__ == "__main__":
