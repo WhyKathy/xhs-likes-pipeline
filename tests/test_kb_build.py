@@ -3,9 +3,14 @@
 from __future__ import annotations
 
 import csv
+import io
+import json
+import os
 import sys
 import unittest
+from contextlib import redirect_stdout
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -227,6 +232,112 @@ class SelectCmdTest(unittest.TestCase):
         rows = {r["大类"]: r for r in self._rows()}
         self.assertEqual(rows["AI与大模型"]["入库"], "")
         self.assertNotIn("游戏", rows)
+
+
+class CheckCmdTest(unittest.TestCase):
+    """核对进度：成品在知识库里就算写完，删掉草稿不该让进度归零。"""
+
+    def setUp(self):
+        self.root = Path(tmpdir())
+        self.derived = self.root / "data" / "derived"
+        self.drafts = self.derived / "drafts"
+        self.vault = self.root / "vault"
+        self.plan = self.derived / "plan.json"
+        self.derived.mkdir(parents=True)
+        self.vault.mkdir()
+        self.ids = ["a" * 24, "b" * 24]
+        self.plan_obj = {
+            "packs": [{
+                "category": "AI与大模型",
+                "topic": "面经题库",
+                "notes": list(self.ids),
+            }]
+        }
+        self.plan.write_text(json.dumps(self.plan_obj, ensure_ascii=False), encoding="utf-8")
+
+    def _summary_md(self, ids=None, prose_lines=40) -> str:
+        ids = self.ids if ids is None else ids
+        prose = "\n".join(f"第{i}条：这类题先讲机制再讲取舍。" for i in range(prose_lines))
+        index = "\n".join(f"[{i + 1}] {n} · 标题" for i, n in enumerate(ids))
+        return (
+            "---\ntype: xhs_summary\ntopic: AI与大模型/面经题库\n"
+            "category: AI与大模型\nnotes: 2\n---\n"
+            f"{kb.GEN_BEGIN}\n# 面经题库\n\n{prose}\n\n## 来源\n\n{index}\n{kb.GEN_END}\n\n"
+            "<!-- manual:begin -->\n## 我的补充\n<!-- manual:end -->\n"
+        )
+
+    def _run(self, with_vault=True) -> tuple[int, str]:
+        args = SimpleNamespace(vault=str(self.vault) if with_vault else None)
+        env = {k: v for k, v in os.environ.items() if k != "XHS_VAULT"}
+        buf = io.StringIO()
+        with patch.object(kb, "PLAN", self.plan), \
+                patch.object(kb, "OUT", self.derived), \
+                patch.object(kb, "DRAFTS", self.drafts), \
+                patch.dict(os.environ, env, clear=True), \
+                redirect_stdout(buf):
+            code = kb.cmd_check(args)
+        return code, buf.getvalue()
+
+    def _write_vault(self, text=None):
+        p = self.vault / "AI与大模型" / "面经题库.md"
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(self._summary_md() if text is None else text, encoding="utf-8")
+        return p
+
+    def _write_draft(self, text=None):
+        p = self.drafts / "AI与大模型" / "面经题库.md"
+        p.parent.mkdir(parents=True, exist_ok=True)
+        body = "\n".join(f"第{i}条：这类题先讲机制再讲取舍。" for i in range(20))
+        idx = "\n".join(f"[{i + 1}] {n} · 标题" for i, n in enumerate(self.ids))
+        p.write_text(text or f"# 面经题库\n\n{body}\n\n## 来源\n\n{idx}\n", encoding="utf-8")
+        return p
+
+    def test_vault_counts_as_done(self):
+        """成品在知识库里、草稿已删，仍应算完成——这是这次改动的核心。"""
+        self._write_vault()
+        code, out = self._run()
+        self.assertEqual(code, 0)
+        self.assertIn("完成 1 / 1", out)
+        self.assertIn("知识库 1", out)
+
+    def test_draft_counts_when_no_vault(self):
+        self._write_draft()
+        code, out = self._run(with_vault=False)
+        self.assertEqual(code, 0)
+        self.assertIn("草稿 1", out)
+        self.assertIn("加 --vault", out)
+
+    def test_nothing_written(self):
+        code, out = self._run()
+        self.assertEqual(code, 1)
+        self.assertIn("没写（1）", out)
+
+    def test_skeleton_in_vault_not_done(self):
+        """只有标题没有正文，不能算写完。"""
+        self._write_vault(self._summary_md(prose_lines=0))
+        code, out = self._run()
+        self.assertEqual(code, 1)
+        self.assertIn("仅骨架", out)
+
+    def test_missing_ids_in_vault_not_done(self):
+        """成品漏了素材，等于没汇总，不能算完成。"""
+        self._write_vault(self._summary_md(ids=["a" * 24]))
+        code, out = self._run()
+        self.assertEqual(code, 1)
+        self.assertIn("漏 1 条", out)
+
+    def test_other_markdown_not_counted(self):
+        """vault 里的普通笔记不能被当成成品。"""
+        p = self.vault / "随手记.md"
+        p.write_text("# 随手记\n" + "随便写点。" * 100, encoding="utf-8")
+        code, out = self._run()
+        self.assertEqual(code, 1)
+        self.assertIn("没写", out)
+
+    def test_missing_vault_dir_errors(self):
+        args = SimpleNamespace(vault=str(self.root / "不存在"))
+        with patch.object(kb, "PLAN", self.plan), self.assertRaises(SystemExit):
+            kb.cmd_check(args)
 
 
 if __name__ == "__main__":

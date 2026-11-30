@@ -6,7 +6,7 @@
   select    读源数据库，生成大类选择清单（CSV），由人勾选入库与否
   plan      读选择清单，按主题映射把素材打成输入包（超阈值自动分片）
   scaffold  按计划为每个主题生成 md 骨架
-  check     校验汇总产物对输入包的覆盖率与溯源字段
+  check     核对进度：给 --vault 时认知识库里的成品，没给只看草稿
 
 数据源是 data/state/library.sqlite，不再扫 data/raw/：字段筛选与统计在库里一句 SQL
 就够，扫目录要读 806 个 JSON。库里还没有东西时先跑 python3 -m service db import。
@@ -38,6 +38,7 @@ SELECT_CSV = OUT / "selection.csv"
 TOPIC_MAP = OUT / "topic_map.json"
 PLAN = OUT / "plan.json"
 PACKS = OUT / "packs"
+DRAFTS = OUT / "drafts"
 
 TAG_RE = re.compile(r"#\S+?\[话题\]")
 CHUNK_BYTES = 60_000  # 单个输入包上限，超过则分片
@@ -364,45 +365,119 @@ def frontmatter(text: str) -> dict:
     return out
 
 
+GEN_BEGIN = "<!-- generated:begin -->"
+GEN_END = "<!-- generated:end -->"
+
+
+def summary_index(vault: Path) -> dict[tuple[str, str], Path]:
+    """扫知识库里由本流水线生成的 md，按 frontmatter 的 topic 建索引。
+
+    只认 `type: xhs_summary`，vault 里其他笔记一概不碰。按 frontmatter 而非目录
+    结构定位，换了目标目录也不会失效。
+    """
+    out: dict[tuple[str, str], Path] = {}
+    for md in vault.rglob("*.md"):
+        try:
+            fm = frontmatter(md.read_text(encoding="utf-8"))
+        except OSError:
+            continue
+        if (fm.get("type") or "").strip() != "xhs_summary":
+            continue
+        topic = (fm.get("topic") or "").strip()
+        if "/" not in topic:
+            continue
+        cat, name = topic.split("/", 1)
+        out[(cat.strip(), name.strip())] = md
+    return out
+
+
+def judge(text: str, need: set[str], is_summary: bool) -> tuple[str, str]:
+    """判定一份产物写完没有。返回 (状态, 说明)，状态取 ok / partial / skeleton。
+
+    成品只看 generated 段：manual 段是人写的补充，内容再多也不能证明素材被汇总过。
+    """
+    if is_summary:
+        i, j = text.find(GEN_BEGIN), text.find(GEN_END)
+        body = text[i + len(GEN_BEGIN):j] if 0 <= i < j else ""
+    else:
+        k = text.find("\n---", 4)
+        body = text[k + 4:] if text.startswith("---") and k >= 0 else text
+    lost = need - set(re.findall(r"[0-9a-f]{24}", body))
+    if lost:
+        return "partial", f"漏 {len(lost)} 条 note_id"
+    prose = "\n".join(
+        l for l in body.splitlines() if l.strip() and not l.lstrip().startswith("#")
+    )
+    if len(prose) < 200:
+        return "skeleton", "仅骨架，正文未填"
+    return "ok", ""
+
+
 def cmd_check(args) -> int:
+    """核对计划里的主题写完了没有。
+
+    成品在知识库里才算数，草稿只是中间态——删掉草稿不该让进度归零。给 --vault
+    时优先认知识库里的成品，没有成品的再看草稿，两者都没有才算没写。
+    """
     if not PLAN.exists():
         raise SystemExit(f"缺少计划文件：{PLAN}")
     plan = json.loads(PLAN.read_text(encoding="utf-8"))
-    missing, partial, skeleton, ok = [], [], [], 0
+
+    vault_arg = args.vault or os.environ.get("XHS_VAULT")
+    vault = Path(os.path.expanduser(vault_arg)).resolve() if vault_arg else None
+    if vault and not vault.is_dir():
+        raise SystemExit(f"知识库目录不存在：{vault}")
+    index = summary_index(vault) if vault else {}
 
     by_topic = defaultdict(list)
     for p in plan["packs"]:
         by_topic[(p["category"], p["topic"])].append(p)
 
-    for (cat, topic), packs in by_topic.items():
-        md = OUT / cat / f"{slug(topic)}.md"
-        if not md.exists():
-            missing.append(f"{cat}/{topic}")
-            continue
-        text = md.read_text(encoding="utf-8")
-        fm = frontmatter(text)
-        declared = fm.get("note_ids", "")
-        need = {n for p in packs for n in p["notes"]}
-        if not declared:
-            partial.append(f"{cat}/{topic}（缺 note_ids 头）")
-            continue
-        got = set(re.findall(r"[0-9a-f]{24}", declared))
-        lost = need - got
-        if lost:
-            partial.append(f"{cat}/{topic}（漏 {len(lost)} 条）")
-            continue
-        body = text[text.find("\n---", 4) + 4:] if text.find("\n---", 4) >= 0 else text
-        prose = "\n".join(
-            l for l in body.splitlines() if l.strip() and not l.lstrip().startswith("#")
-        )
-        if len(prose) < 200:
-            skeleton.append(f"{cat}/{topic}")
-        else:
-            ok += 1
+    in_vault, in_draft = [], []
+    missing, skeleton, partial = [], [], []
 
-    print(f"[kb] 覆盖完成 {ok} / {len(by_topic)} 个主题")
+    for (cat, topic), packs in by_topic.items():
+        need = {n for p in packs for n in p["notes"]}
+        key = f"{cat}/{topic}"
+        reasons: list[str] = []
+
+        mdv = index.get((cat, topic))
+        if mdv is not None:
+            state, why = judge(mdv.read_text(encoding="utf-8"), need, is_summary=True)
+            if state == "ok":
+                in_vault.append(key)
+                continue
+            reasons.append(f"知识库成品{why}")
+
+        md = DRAFTS / cat / f"{slug(topic)}.md"
+        if md.exists():
+            state, why = judge(md.read_text(encoding="utf-8"), need, is_summary=False)
+            if state == "ok":
+                in_draft.append(key)
+                continue
+            reasons.append(f"草稿{why}")
+
+        if not reasons:
+            missing.append(key)
+        elif all("骨架" in r for r in reasons):
+            skeleton.append(f"{key}（{'；'.join(reasons)}）")
+        else:
+            partial.append(f"{key}（{'；'.join(reasons)}）")
+
+    done = len(in_vault) + len(in_draft)
+    print(f"[kb] 完成 {done} / {len(by_topic)} 个主题（知识库 {len(in_vault)}，草稿 {len(in_draft)}）")
+    if not vault:
+        print("  只看了草稿；加 --vault <知识库路径> 可核对已入库的成品")
+    if in_vault:
+        print(f"  已入库（{len(in_vault)}）：")
+        for x in in_vault:
+            print("   ", x)
+    if in_draft:
+        print(f"  已有草稿、未入库（{len(in_draft)}）：")
+        for x in in_draft:
+            print("   ", x)
     if missing:
-        print(f"  未生成（{len(missing)}）：")
+        print(f"  没写（{len(missing)}）：")
         for x in missing:
             print("   ", x)
     if skeleton:
@@ -469,7 +544,8 @@ def main() -> int:
     sub.add_parser("select", help="生成大类选择清单")
     sub.add_parser("plan", help="按选择与主题映射生成输入包")
     sub.add_parser("scaffold", help="为每个主题生成 md 骨架")
-    sub.add_parser("check", help="校验汇总产物覆盖率")
+    ck = sub.add_parser("check", help="校验汇总产物覆盖率")
+    ck.add_argument("--vault", help="知识库根目录，也可用环境变量 XHS_VAULT；给了就优先认已入库的成品")
     args = ap.parse_args()
     return {
         "select": cmd_select,
