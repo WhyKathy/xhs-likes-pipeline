@@ -129,22 +129,31 @@ def parse_answer(text: str) -> bool | None:
 
 
 def run_interactive(rows: list[dict[str, str]], ask=input) -> list[dict[str, str]]:
-    """逐行问。回车沿用当前值；q 随时退出，已答的保留。"""
+    """逐行问。已有选择时回车沿用，没有时回车算「否」；q 随时退出，已答的保留。
+
+    没有旧值时「沿用」等于什么都没发生，看起来像没生效，所以直接把未定落成
+    「否」——默认不入库，与清单里新增大类留空的保守口径一致。
+    """
     for i, r in enumerate(rows, 1):
         cat = (r.get("大类") or "").strip()
         if not cat:
             continue
-        cur = r.get("入库") or "未定"
-        head = f"[{i}/{len(rows)}] {cat}  {r.get('条数') or '?'} 条 / {r.get('主题数') or '?'} 主题  当前：{cur}"
+        cur = (r.get("入库") or "").strip()
+        known = cur in (YES, NO)
+        tip = f"当前：{cur}，回车沿用" if known else "当前：未定，回车=否"
+        head = f"[{i}/{len(rows)}] {cat}  {r.get('条数') or '?'} 条 / {r.get('主题数') or '?'} 主题  {tip}"
         while True:
-            ans = ask(f"{head}\n  入库？(是/否，回车沿用，q 退出) ").strip()
+            ans = ask(f"{head}\n  入库？(是 / 否 / q 退出) ").strip()
             if ans.lower() == "q":
                 return rows
+            if not ans:
+                if not known:
+                    r["入库"] = NO
+                break
             v = parse_answer(ans)
-            if v is None and ans:
-                print("  只认 是 / 否 / 回车 / q")
+            if v is None:
+                print("  只认 是 / 否 / q，或直接回车")
                 continue
-            if v is not None:
-                r["入库"] = YES if v else NO
+            r["入库"] = YES if v else NO
             break
     return rows

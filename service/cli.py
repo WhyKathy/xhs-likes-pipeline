@@ -561,7 +561,10 @@ def cmd_select(args) -> int:
     _print_selection(rows)
     print(f"\n已写入 {path}")
     picked = selection.selected(rows)
-    if not picked:
+    if picked:
+        print(f"已勾选 {len(picked)} 个：{'、'.join(sorted(picked))}")
+        print("下一步： python3 -m service summary build --vault <知识库目录>")
+    else:
         print("提示：一个大类都没选，汇总时不会写任何文件。")
     return 0
 
