@@ -600,10 +600,18 @@ def _print_selection(rows: list[dict]) -> None:
 def cmd_llm_login(args) -> int:
     cfg = Config().ensure()
     try:
-        st = siwc.login(cfg.state_dir, open_browser=not args.no_browser)
+        if getattr(args, "callback_url", None):
+            st = siwc.login_from_callback(cfg.state_dir, args.callback_url)
+        else:
+            st = siwc.login(cfg.state_dir, open_browser=not args.no_browser,
+                            wait=args.wait)
     except siwc.SIWCError as e:
         print(f"✗ {e}")
         return 1
+    if st is None:
+        print("授权地址已生成并保存在本机；完成浏览器授权后，")
+        print("把地址栏的完整地址用 --callback-url 贴回来即可完成登录。")
+        return 0
     print(f"已登录｜套餐额度：{'可用' if st['plan_allowed'] else '未授权'}")
     print(f"凭据：{st['path']}（权限 0600，不进仓库）")
     if not st["model"]:
@@ -829,6 +837,9 @@ def main(argv: list[str] | None = None) -> int:
     ls = pl.add_subparsers(dest="llm_cmd")
     li = ls.add_parser("login", help="用 ChatGPT 账号登录，授权会员额度")
     li.add_argument("--no-browser", action="store_true", help="不自动开浏览器，只打印授权地址")
+    li.add_argument("--callback-url", help="回调没接住时，贴回浏览器地址栏的完整授权地址")
+    li.add_argument("--wait", action="store_true",
+                    help="在本进程等待回调并直接完成（会挂起；默认只生成地址，不等待）")
     li.set_defaults(func=cmd_llm_login)
     lm = ls.add_parser("models", help="列出当前账号可用的模型 slug")
     lm.set_defaults(func=cmd_llm_models)

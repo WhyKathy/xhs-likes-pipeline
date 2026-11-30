@@ -9,6 +9,7 @@
 
 - **第二种 LLM 接入方式：ChatGPT 会员登录，且为默认**。不想申请 API key 的人直接 `python3 -m service llm login` 用 ChatGPT 账号授权会员额度，写稿与分类走官方 Sign in with ChatGPT 的 Responses API。原有的 API key 方式仍可用，显式设 `PIPE_LLM_MODE=api`。凭据只存本机 `data/state/chatgpt_auth.json`（权限 0600），不进仓库、不进日志。
 - 一键流水线按六步在终端显示进度、耗时与结果，子进程输出统一缩进；管道/重定向下自动退回纯文本，不靠颜色单独表达状态。
+- **ChatGPT 授权不再因本地端口没接住而作废，也不再挂后台等待进程**：`llm login` 只生成授权地址并把 state / PKCE 密钥落盘（0600）后立即返回；浏览器跳回 `127.0.0.1` 显示「无法访问」属正常，用 `llm login --callback-url '<地址>'` 贴回地址即可完成登录，不用重新授权。密钥按 state 分别保存，多开几条链接也不会互相覆盖。要在本进程等回调可用 `llm login --wait`。
 
 ## [1.1.0] - 2026-11-29
 

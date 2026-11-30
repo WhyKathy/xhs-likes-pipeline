@@ -320,7 +320,7 @@ class LoginTest(unittest.TestCase):
 
         with patch.object(siwc.http.server, "HTTPServer", FakeServer), \
                 patch.object(siwc.urllib.request, "urlopen", fake_urlopen):
-            st = siwc.login(self.state, open_browser=False, ask=capture_say)
+            st = siwc.login(self.state, open_browser=False, wait=True, ask=capture_say)
         query = urllib.parse.parse_qs(urllib.parse.urlparse(url_holder[0]).query)
         self.assertEqual(query["client_id"], [siwc.DYNAMIC_CLIENT])
         self.assertEqual(query["agent_name_hint"], [siwc.AGENT_NAME])
@@ -351,8 +351,130 @@ class LoginTest(unittest.TestCase):
         with patch.object(siwc.http.server, "HTTPServer", FakeServer), \
                 patch.object(siwc.webbrowser, "open"):
             with self.assertRaises(siwc.SIWCError) as cm:
-                siwc.login(self.state, ask=lambda _: None)
+                siwc.login(self.state, wait=True, ask=lambda _: None)
         self.assertIn("state", str(cm.exception))
+
+    def test_login_default_does_not_wait_or_listen(self):
+        """默认 login 只生成地址并落盘，不挂后台进程、不等回调。"""
+        seen = {}
+
+        def capture(text):
+            seen.setdefault("lines", []).append(text)
+
+        with patch.object(siwc.http.server, "HTTPServer",
+                          side_effect=AssertionError("不该启动监听")):
+            st = siwc.login(self.state, open_browser=False, ask=capture)
+        self.assertIsNone(st)
+        self.assertTrue(any("authorize?" in s for s in seen["lines"]))
+        self.assertTrue(any("--callback-url" in s for s in seen["lines"]))
+        self.assertTrue(siwc.load_pending(self.state).get("verifier"))
+
+    def test_login_saves_pending_verifier(self):
+        """发起授权时把 PKCE 状态落盘，端口没接住也能补完。"""
+        seen = {}
+        url_holder = [""]
+
+        class FakeServer:
+            timeout = 0
+            server_address = ("127.0.0.1", 1455)
+
+            def __init__(self, addr, handler): pass
+
+            def handle_request(self):
+                q = urllib.parse.parse_qs(urllib.parse.urlparse(url_holder[0]).query)
+                siwc._Callback.result = {
+                    "code": "C", "state": q["state"][0],
+                    "client_id": "oaiapp_x", "scope": siwc.SCOPES,
+                }
+
+            def server_close(self): pass
+
+        def fake_urlopen(req, timeout=None):
+            seen["token_body"] = urllib.parse.parse_qs(req.data.decode())
+            return FakeResponse(b'{"access_token":"A","refresh_token":"R",'
+                                b'"expires_in":3600,"scope":"' + siwc.SCOPES.encode() + b'"}')
+
+        def capture(text):
+            if "authorize?" in text:
+                url_holder[0] = text
+
+        # 让 handle_request 直接抛错，模拟回调根本没到（进程即将超时退出）。
+        with patch.object(siwc.http.server, "HTTPServer", FakeServer), \
+                patch.object(siwc.urllib.request, "urlopen", fake_urlopen):
+            # 先只跑到生成 URL，检查 pending 是否落盘。
+            class StopLoop(Exception): pass
+            with patch.object(siwc.time, "time", side_effect=[0, 1, 999]):
+                try:
+                    siwc.login(self.state, open_browser=False, wait=True, ask=capture, timeout=1)
+                except siwc.SIWCError:
+                    pass
+
+        pending = siwc.load_pending(self.state)
+        self.assertTrue(pending.get("verifier"))
+        self.assertTrue(pending.get("state"))
+        self.assertTrue(pending.get("redirect", "").startswith("http://127.0.0.1:"))
+        self.assertEqual(pending["state"],
+                         urllib.parse.parse_qs(urllib.parse.urlparse(url_holder[0]).query)["state"][0])
+
+    def test_login_from_callback_completes_after_process_exit(self):
+        """进程退出、端口没接住后，贴回浏览器地址栏 URL 仍能换出 token。"""
+        pending = {
+            "state": "ST", "verifier": "VER", "host": "urn:uuid:x",
+            "redirect": "http://127.0.0.1:1455/auth/callback", "issued": "oaiapp_x",
+        }
+        siwc.save_pending(self.state, pending)
+        seen = {}
+
+        def fake_urlopen(req, timeout=None):
+            seen["token_body"] = urllib.parse.parse_qs(req.data.decode())
+            return FakeResponse(b'{"access_token":"A","refresh_token":"R",'
+                                b'"expires_in":3600,"scope":"' + siwc.SCOPES.encode() + b'"}')
+
+        cb = ("http://127.0.0.1:1455/auth/callback?code=C&state=ST&client_id=oaiapp_x")
+        with patch.object(siwc.urllib.request, "urlopen", fake_urlopen):
+            st = siwc.login_from_callback(self.state, cb)
+
+        self.assertTrue(st["logged_in"])
+        self.assertEqual(seen["token_body"]["code_verifier"], ["VER"])
+        self.assertEqual(seen["token_body"]["code"], ["C"])
+        self.assertEqual(siwc.load_creds(self.state)["client_id"], "oaiapp_x")
+        # 成功后 pending 清掉，不能重复用同一个 code
+        self.assertFalse(siwc.load_pending(self.state))
+
+    def test_pending_is_scoped_by_state_not_overwritten(self):
+        """两条授权链接各自保存 verifier；A 的回调只能用 A 的 verifier。"""
+        siwc.save_pending(self.state, {
+            "state": "ST_A", "verifier": "VER_A", "host": "urn:uuid:x",
+            "redirect": "http://127.0.0.1:1455/auth/callback", "issued": "oaiapp_x",
+        })
+        siwc.save_pending(self.state, {
+            "state": "ST_B", "verifier": "VER_B", "host": "urn:uuid:x",
+            "redirect": "http://127.0.0.1:1455/auth/callback", "issued": "oaiapp_x",
+        })
+        self.assertEqual(siwc.load_pending(self.state, "ST_A")["verifier"], "VER_A")
+        self.assertEqual(siwc.load_pending(self.state, "ST_B")["verifier"], "VER_B")
+
+        seen = {}
+
+        def fake_urlopen(req, timeout=None):
+            seen["verifier"] = urllib.parse.parse_qs(req.data.decode())["code_verifier"][0]
+            return FakeResponse(b'{"access_token":"A","refresh_token":"R",'
+                                b'"expires_in":3600,"scope":"' + siwc.SCOPES.encode() + b'"}')
+
+        cb_a = "http://127.0.0.1:1455/auth/callback?code=C&state=ST_A&client_id=oaiapp_x"
+        with patch.object(siwc.urllib.request, "urlopen", fake_urlopen):
+            siwc.login_from_callback(self.state, cb_a)
+        self.assertEqual(seen["verifier"], "VER_A")
+
+    def test_login_from_callback_rejects_unknown_state(self):
+        siwc.save_pending(self.state, {
+            "state": "ST", "verifier": "VER", "host": "urn:uuid:x",
+            "redirect": "http://127.0.0.1:1455/auth/callback", "issued": "oaiapp_x",
+        })
+        wrong = "http://127.0.0.1:1455/auth/callback?code=C&state=WRONG&client_id=oaiapp_x"
+        with self.assertRaises(siwc.SIWCError) as cm:
+            siwc.login_from_callback(self.state, wrong)
+        self.assertIn("授权状态不在本机", str(cm.exception))
 
     def test_login_without_plan_scope_is_rejected(self):
         class FakeServer:
@@ -376,7 +498,7 @@ class LoginTest(unittest.TestCase):
         with patch.object(siwc.http.server, "HTTPServer", FakeServer), \
                 patch.object(siwc.urllib.request, "urlopen", fake_urlopen):
             with self.assertRaises(siwc.SIWCError) as cm:
-                siwc.login(self.state, ask=capture_say)
+                siwc.login(self.state, wait=True, ask=capture_say)
         self.assertIn("chatgpt.tokens.use.direct", str(cm.exception))
         self.assertFalse(siwc.load_creds(self.state).get("access_token"))
 
