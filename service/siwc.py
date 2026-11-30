@@ -209,7 +209,10 @@ class _Callback(http.server.BaseHTTPRequestHandler):
         if parsed.path != "/auth/callback":
             self.send_error(404)
             return
-        self.result = dict(urllib.parse.parse_qsl(parsed.query, keep_blank_values=True))
+        # 必须写类属性：login() 的等待循环读的是 _Callback.result。
+        # 写成 self.result 只会落到 handler 实例上，回调看起来成功，主循环
+        # 却永远等不到结果，最后只能超时。
+        type(self).result = dict(urllib.parse.parse_qsl(parsed.query, keep_blank_values=True))
         self.send_response(200)
         self.send_header("Content-Type", "text/html; charset=utf-8")
         self.end_headers()
