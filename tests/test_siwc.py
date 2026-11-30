@@ -1,0 +1,367 @@
+"""Sign in with ChatGPT 的离线单测：模式分流、参数约束、SSE 判定、凭据安全。
+
+假 HTTP / 假 SSE，不发真实网络请求、不碰真实凭据。
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import sys
+import unittest
+import urllib.parse
+from pathlib import Path
+from unittest.mock import patch
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+
+from tests import tmpdir  # noqa: E402
+from service import classifier, compose, siwc  # noqa: E402
+
+
+def sse(*events: dict) -> bytes:
+    return "".join(
+        "data: " + json.dumps(e, ensure_ascii=False) + "\n\n" for e in events
+    ).encode("utf-8")
+
+
+def delta(text: str) -> dict:
+    return {"type": "response.output_text.delta", "delta": text}
+
+
+class FakeResponse:
+    def __init__(self, body: bytes) -> None:
+        self._body = body
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *args):
+        return False
+
+    def read(self):
+        return self._body
+
+    def __iter__(self):
+        for line in self._body.splitlines(keepends=True):
+            yield line
+
+
+class CredTest(unittest.TestCase):
+    def setUp(self):
+        self.state = Path(tmpdir())
+
+    def test_empty_status_is_safe(self):
+        st = siwc.status(self.state)
+        self.assertFalse(st["logged_in"])
+        self.assertFalse(st["plan_allowed"])
+        self.assertIn("chatgpt_auth.json", st["path"])
+
+    def test_save_load_and_no_token_in_status(self):
+        siwc.save_creds(self.state, {
+            "access_token": "SECRET_ACCESS", "refresh_token": "SECRET_REFRESH",
+            "client_id": "oaiapp_x", "scopes": [siwc.PLAN_SCOPE],
+        })
+        raw = siwc.cred_path(self.state).read_text(encoding="utf-8")
+        st = siwc.status(self.state)
+        self.assertIn("SECRET_ACCESS", raw)  # 文件里当然有，但下面这些都是脱敏的
+        self.assertNotIn("SECRET_ACCESS", json.dumps(st))
+        self.assertNotIn("SECRET_REFRESH", json.dumps(st))
+        self.assertTrue(st["logged_in"])
+        self.assertTrue(st["plan_allowed"])
+        if os.name != "nt":
+            self.assertEqual(os.stat(siwc.cred_path(self.state)).st_mode & 0o777, 0o600)
+
+    def test_host_id_is_stable(self):
+        a = siwc._ensure_host_id({})
+        b = siwc._ensure_host_id({"ext_agent_host_id": a})
+        self.assertTrue(a.startswith("urn:uuid:"))
+        self.assertEqual(a, b)
+
+    def test_pkce_challenge_matches_verifier(self):
+        import base64
+        import hashlib
+        v, c = siwc._pkce()
+        expect = base64.urlsafe_b64encode(hashlib.sha256(v.encode()).digest()).rstrip(b"=").decode()
+        self.assertEqual(c, expect)
+        self.assertNotIn("=", c)
+
+    def test_clear_creds(self):
+        siwc.save_creds(self.state, {"access_token": "x"})
+        siwc.clear_creds(self.state)
+        self.assertFalse(siwc.cred_path(self.state).exists())
+
+
+class ConfigTest(unittest.TestCase):
+    def test_default_mode_is_api(self):
+        cfg = classifier.LLMConfig(base_url="http://x", api_key="k")
+        self.assertEqual(cfg.mode, "api")
+        self.assertTrue(cfg.configured)
+        self.assertEqual(cfg.model, "gpt-4o-mini")
+
+    def test_chatgpt_mode_uses_credential_state(self):
+        state = Path(tmpdir())
+        cfg = classifier.LLMConfig(mode="chatgpt", state_dir=state)
+        self.assertEqual(cfg.model, "")
+        self.assertFalse(cfg.configured)
+        siwc.save_creds(state, {"access_token": "x", "client_id": "oaiapp_y"})
+        self.assertTrue(classifier.LLMConfig(mode="chatgpt", state_dir=state).configured)
+
+    def test_load_config_reads_mode(self):
+        state = Path(tmpdir())
+        (state / "config.json").write_text(
+            json.dumps({"llm": {"mode": "chatgpt", "model": "gpt-6.2-sol"}}), encoding="utf-8"
+        )
+        cfg = classifier.load_config(state)
+        self.assertEqual(cfg.mode, "chatgpt")
+        self.assertEqual(cfg.model, "gpt-6.2-sol")
+        with patch.dict(os.environ, {"PIPE_LLM_MODE": "api", "PIPE_LLM_MODEL": "m"}):
+            self.assertEqual(classifier.load_config(state).mode, "api")
+
+
+class ChatTest(unittest.TestCase):
+    def setUp(self):
+        self.state = Path(tmpdir())
+        siwc.save_creds(self.state, {
+            "access_token": "ACCESS", "refresh_token": "REFRESH",
+            "client_id": "oaiapp_x", "scopes": [siwc.PLAN_SCOPE],
+            "expires_at": 9e18, "ext_agent_host_id": "urn:uuid:x",
+        })
+
+    def _chat(self, events, *, model="gpt-6.2-sol"):
+        reqs = []
+
+        def fake_urlopen(req, timeout=None):
+            reqs.append((req, timeout))
+            return FakeResponse(sse(*events))
+
+        with patch.object(siwc.urllib.request, "urlopen", fake_urlopen):
+            text = siwc.chat("系统提示", "用户内容", model, self.state)
+        return text, reqs[0][0]
+
+    def test_success_requires_completed(self):
+        text, req = self._chat([delta("你好"), delta("世界"),
+                                {"type": "response.completed"}])
+        self.assertEqual(text, "你好世界")
+        body = json.loads(req.data.decode("utf-8"))
+        self.assertEqual(body["model"], "gpt-6.2-sol")
+        self.assertFalse(body["store"])
+        self.assertTrue(body["stream"])
+        self.assertEqual(body["instructions"], "系统提示")
+        self.assertEqual(body["input"], [{"role": "user", "content": "用户内容"}])
+        for forbidden in ("temperature", "max_tokens", "max_output_tokens", "top_p"):
+            self.assertNotIn(forbidden, body)
+        self.assertEqual(req.get_header("Authorization"), "Bearer ACCESS")
+
+    def test_failed_event_discards_output(self):
+        with self.assertRaises(siwc.SIWCError):
+            self._chat([delta("半截"), {"type": "response.failed", "response": {"error": {"code": "bad"}}}])
+
+    def test_incomplete_and_interrupted_are_failures(self):
+        for events in (
+            [delta("半截"), {"type": "response.incomplete"}],
+            [delta("半截")],  # 没有 response.completed
+        ):
+            with self.subTest(events=events), self.assertRaises(siwc.SIWCError):
+                self._chat(events)
+
+    def test_usage_limit_error_is_explicit(self):
+        with self.assertRaises(siwc.SIWCError) as cm:
+            self._chat([{"type": "response.failed", "response": {
+                "error": {"code": "subscription_sharing_usage_limit_exceeded"}}}])
+        self.assertIn("settings/usage", str(cm.exception))
+        self.assertEqual(cm.exception.code, "subscription_sharing_usage_limit_exceeded")
+
+    def test_no_model_refuses_to_pick_one(self):
+        with self.assertRaises(siwc.SIWCError) as cm:
+            siwc.chat("s", "u", "", self.state)
+        self.assertIn("PIPE_LLM_MODEL", str(cm.exception))
+
+    def test_compose_dispatches_to_siwc(self):
+        cfg = classifier.LLMConfig(mode="chatgpt", state_dir=self.state, model="gpt-6.2-sol")
+        with patch.object(siwc, "chat", return_value="# 汇总\n正文") as fake:
+            out = compose.chat(cfg, "sys", "user")
+        self.assertEqual(out, "# 汇总\n正文")
+        self.assertEqual(fake.call_args.args[:3], ("sys", "user", "gpt-6.2-sol"))
+
+    def test_api_mode_unchanged(self):
+        cfg = classifier.LLMConfig(base_url="http://x/v1", api_key="SECRET", model="m")
+        seen = []
+
+        class R:
+            def __enter__(self): return self
+            def __exit__(self, *a): return False
+            def read(self): return b'{"choices":[{"message":{"content":"ok"}}]}'
+
+        def fake(req, timeout=None):
+            seen.append(req)
+            return R()
+
+        with patch.object(compose.urllib.request, "urlopen", fake):
+            self.assertEqual(compose.chat(cfg, "s", "u"), "ok")
+        self.assertEqual(seen[0].full_url, "http://x/v1/chat/completions")
+        self.assertNotIn("SECRET", str(compose.chat.__doc__ or ""))
+
+
+class RefreshTest(unittest.TestCase):
+    def setUp(self):
+        self.state = Path(tmpdir())
+
+    def test_refresh_before_expiry(self):
+        siwc.save_creds(self.state, {
+            "access_token": "OLD", "refresh_token": "R1", "client_id": "oaiapp_x",
+            "expires_at": 9e18, "scopes": [siwc.PLAN_SCOPE],
+        })
+        self.assertEqual(siwc.access_token(self.state), "OLD")
+
+    def test_refresh_rotates_and_persists(self):
+        siwc.save_creds(self.state, {
+            "access_token": "OLD", "refresh_token": "R1", "client_id": "oaiapp_x",
+            "expires_at": 0, "scopes": [siwc.PLAN_SCOPE],
+        })
+        replies = [{
+            "access_token": "NEW", "refresh_token": "R2", "expires_in": 3600,
+            "scope": siwc.SCOPES,
+        }]
+
+        def fake(url, fields, **kwargs):
+            data = urllib.parse.urlencode(fields).encode("utf-8")
+            self.assertIn("grant_type=refresh_token", data.decode())
+            self.assertIn("client_id=oaiapp_x", data.decode())
+            self.assertIn("refresh_token=R1", data.decode())
+            self.assertIn("resource=", data.decode())
+            self.assertNotIn("scope=", data.decode())
+            return replies[0]
+
+        with patch.object(siwc, "_post_form", fake):
+            self.assertEqual(siwc.access_token(self.state), "NEW")
+        saved = siwc.load_creds(self.state)
+        self.assertEqual(saved["access_token"], "NEW")
+        self.assertEqual(saved["refresh_token"], "R2")
+
+    def test_invalid_grant_clears_credentials(self):
+        siwc.save_creds(self.state, {
+            "access_token": "OLD", "refresh_token": "R1", "client_id": "oaiapp_x",
+            "expires_at": 0,
+        })
+        with patch.object(siwc, "_post_form", side_effect=siwc.SIWCError("bad", "invalid_grant")):
+            with self.assertRaises(siwc.SIWCError) as cm:
+                siwc.access_token(self.state)
+        self.assertIn("llm login", str(cm.exception))
+        self.assertFalse(siwc.cred_path(self.state).exists())
+
+
+class LoginTest(unittest.TestCase):
+    def setUp(self):
+        self.state = Path(tmpdir())
+
+    def test_login_dynamic_registration_saves_issued_client_id(self):
+        seen = {}
+        url_holder = [""]
+
+        class FakeServer:
+            timeout = 0
+            server_address = ("127.0.0.1", 1455)
+
+            def __init__(self, addr, handler):
+                seen["addr"] = addr
+
+            def handle_request(self):
+                query = urllib.parse.parse_qs(urllib.parse.urlparse(url_holder[0]).query)
+                siwc._Callback.result = {
+                    "code": "C", "state": query["state"][0],
+                    "client_id": "oaiapp_issued", "scope": siwc.SCOPES,
+                }
+
+            def server_close(self):
+                pass
+
+        def fake_urlopen(req, timeout=None):
+            body = urllib.parse.parse_qs(req.data.decode())
+            seen["token_body"] = body
+            return FakeResponse(b'{"access_token":"A","refresh_token":"R",'
+                                b'"id_token":"I","expires_in":3600,"scope":"' +
+                                siwc.SCOPES.encode() + b'"}')
+
+        def capture_say(text):
+            seen.setdefault("lines", []).append(text)
+            if "authorize?" in text:
+                url_holder[0] = text
+
+        with patch.object(siwc.http.server, "HTTPServer", FakeServer), \
+                patch.object(siwc.urllib.request, "urlopen", fake_urlopen):
+            st = siwc.login(self.state, open_browser=False, ask=capture_say)
+        query = urllib.parse.parse_qs(urllib.parse.urlparse(url_holder[0]).query)
+        self.assertEqual(query["client_id"], [siwc.DYNAMIC_CLIENT])
+        self.assertEqual(query["agent_name_hint"], [siwc.AGENT_NAME])
+        self.assertTrue(query["ext_agent_host_id"][0].startswith("urn:uuid:"))
+        self.assertEqual(query["code_challenge_method"], ["S256"])
+        self.assertEqual(query["scope"], [siwc.SCOPES])
+        self.assertEqual(query["resource"], [siwc.RESOURCE])
+        self.assertTrue(st["logged_in"])
+        self.assertTrue(st["plan_allowed"])
+        self.assertEqual(siwc.load_creds(self.state)["client_id"], "oaiapp_issued")
+        body = seen["token_body"]
+        self.assertEqual(body["grant_type"], ["authorization_code"])
+        self.assertEqual(body["client_id"], ["oaiapp_issued"])
+        self.assertTrue(body["code_verifier"][0])
+        self.assertEqual(body["redirect_uri"], query["redirect_uri"])
+        self.assertEqual(body["resource"], [siwc.RESOURCE])
+
+    def test_login_wrong_state_is_rejected(self):
+        class FakeServer:
+            timeout = 0
+            server_address = ("127.0.0.1", 1455)
+
+            def __init__(self, addr, handler): pass
+            def handle_request(self):
+                siwc._Callback.result = {"code": "C", "state": "WRONG", "client_id": "oaiapp_x"}
+            def server_close(self): pass
+
+        with patch.object(siwc.http.server, "HTTPServer", FakeServer), \
+                patch.object(siwc.webbrowser, "open"):
+            with self.assertRaises(siwc.SIWCError) as cm:
+                siwc.login(self.state, ask=lambda _: None)
+        self.assertIn("state", str(cm.exception))
+
+    def test_login_without_plan_scope_is_rejected(self):
+        class FakeServer:
+            timeout = 0
+            server_address = ("127.0.0.1", 1455)
+
+            def __init__(self, addr, handler): pass
+            def handle_request(self):
+                siwc._Callback.result = {"code": "C", "state": seen_state[0], "client_id": "oaiapp_x"}
+            def server_close(self): pass
+
+        seen_state = [""]
+
+        def capture_say(text):
+            if "authorize?" in text:
+                seen_state[0] = urllib.parse.parse_qs(urllib.parse.urlparse(text).query)["state"][0]
+
+        def fake_urlopen(req, timeout=None):
+            return FakeResponse(b'{"access_token":"A","scope":"openid profile"}')
+
+        with patch.object(siwc.http.server, "HTTPServer", FakeServer), \
+                patch.object(siwc.urllib.request, "urlopen", fake_urlopen):
+            with self.assertRaises(siwc.SIWCError) as cm:
+                siwc.login(self.state, ask=capture_say)
+        self.assertIn("chatgpt.tokens.use.direct", str(cm.exception))
+        self.assertFalse(siwc.load_creds(self.state).get("access_token"))
+
+
+class ModelsTest(unittest.TestCase):
+    def test_filters_visible_models(self):
+        state = Path(tmpdir())
+        body = {"models": [
+            {"slug": "gpt-6.2-sol", "display_name": "GPT 6.2", "visibility": "list"},
+            {"slug": "hidden", "display_name": "Hidden", "visibility": "none"},
+        ]}
+        with patch.object(siwc, "_json_request", return_value=body):
+            self.assertEqual(siwc.list_models(state, "T"), [("gpt-6.2-sol", "GPT 6.2")])
+
+
+if __name__ == "__main__":
+    unittest.main()

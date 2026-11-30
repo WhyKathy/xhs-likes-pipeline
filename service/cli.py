@@ -28,7 +28,7 @@ import threading
 import unicodedata
 from pathlib import Path
 
-from . import __version__, classifier, detail, library, ocr, pipeline, selection, store, summary, term
+from . import __version__, classifier, detail, library, ocr, pipeline, selection, siwc, store, summary, term
 from .config import APP_ID, Config, load_or_create_token, pick_port, save_port
 from .httpapi import create_server, serve_in_thread
 from .queue import Queue
@@ -211,7 +211,12 @@ def cmd_doctor(args) -> int:
     print(f"OCR         {'可用' if ok else '不可用: ' + why}")
 
     llm = classifier.load_config(cfg.state_dir)
-    print(f"LLM         {llm.model if llm.configured else '未配置（分类建议将为空）'}")
+    if llm.mode == "chatgpt":
+        st = siwc.status(cfg.state_dir)
+        state = "已登录" if st["logged_in"] else "未登录，跑 python3 -m service llm login"
+        print(f"LLM         chatgpt 模式｜{state}｜模型 {llm.model or '未指定'}")
+    else:
+        print(f"LLM         {llm.model if llm.configured else '未配置（分类建议将为空）'}")
 
     try:
         port = pick_port(preferred=args.port)
@@ -592,6 +597,48 @@ def _print_selection(rows: list[dict]) -> None:
     print(f"\n共 {len(rows)} 个大类，选 {len(yes)} 个")
 
 
+def cmd_llm_login(args) -> int:
+    cfg = Config().ensure()
+    try:
+        st = siwc.login(cfg.state_dir, open_browser=not args.no_browser)
+    except siwc.SIWCError as e:
+        print(f"✗ {e}")
+        return 1
+    print(f"已登录｜套餐额度：{'可用' if st['plan_allowed'] else '未授权'}")
+    print(f"凭据：{st['path']}（权限 0600，不进仓库）")
+    if not st["model"]:
+        print("下一步：python3 -m service llm models 查模型，再设 PIPE_LLM_MODEL")
+    return 0
+
+
+def cmd_llm_models(args) -> int:
+    cfg = Config().ensure()
+    try:
+        models = siwc.list_models(cfg.state_dir)
+    except siwc.SIWCError as e:
+        print(f"✗ {e}")
+        return 1
+    if not models:
+        print("这个账号没有可用的模型。")
+        return 1
+    for slug, name in models:
+        print(f"{slug}\t{name}")
+    print(f"\n共 {len(models)} 个。设置 PIPE_LLM_MODEL=<slug> 后重跑 --from 4。")
+    return 0
+
+
+def cmd_llm_status(args) -> int:
+    cfg = Config().ensure()
+    llm = classifier.load_config(cfg.state_dir)
+    st = siwc.status(cfg.state_dir)
+    print(f"模式        {llm.mode}")
+    print(f"登录        {'已登录' if st['logged_in'] else '未登录'}")
+    print(f"套餐额度    {'可用' if st['plan_allowed'] else '未授权'}")
+    print(f"模型        {llm.model or '未指定'}")
+    print(f"凭据        {st['path']}")
+    return 0
+
+
 def cmd_run(args) -> int:
     vault = args.vault or os.environ.get("XHS_VAULT")
     report = term.Reporter()
@@ -778,6 +825,16 @@ def main(argv: list[str] | None = None) -> int:
     smb.add_argument("--all-cats", action="store_true", help="忽略勾选清单，处理计划里的全部大类")
     smb.set_defaults(func=cmd_summary_build)
 
+    pl = sub.add_parser("llm", help="LLM 接入：ChatGPT 会员登录与模型查询")
+    ls = pl.add_subparsers(dest="llm_cmd")
+    li = ls.add_parser("login", help="用 ChatGPT 账号登录，授权会员额度")
+    li.add_argument("--no-browser", action="store_true", help="不自动开浏览器，只打印授权地址")
+    li.set_defaults(func=cmd_llm_login)
+    lm = ls.add_parser("models", help="列出当前账号可用的模型 slug")
+    lm.set_defaults(func=cmd_llm_models)
+    lss = ls.add_parser("status", help="查看模式、登录状态与凭据路径")
+    lss.set_defaults(func=cmd_llm_status)
+
     rn = sub.add_parser("run", help="一条命令跑完：入库→分类→分包→写稿→组装")
     rn.add_argument("--vault", help="知识库根目录，也可用环境变量 XHS_VAULT")
     rn.add_argument("--all", action="store_true", help="勾选全部大类，省掉人工勾选")
@@ -790,6 +847,9 @@ def main(argv: list[str] | None = None) -> int:
     args = p.parse_args(argv)
     if not getattr(args, "cmd", None):
         args = p.parse_args(["serve"] + (argv or []))
+    if args.cmd == "llm" and not getattr(args, "func", None):
+        pl.print_help()
+        return 2
     return args.func(args)
 
 

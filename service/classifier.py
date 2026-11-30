@@ -33,13 +33,21 @@ SYSTEM_PROMPT = """你在为一个个人的知识素材库做初步归类。
 
 
 class LLMConfig:
-    def __init__(self, base_url: str = "", api_key: str = "", model: str = ""):
+    """两种模式：api（自配兼容端点 + key）/ chatgpt（官方会员 OAuth）。"""
+
+    def __init__(self, base_url: str = "", api_key: str = "", model: str = "",
+                 mode: str = "api", state_dir: Path | None = None):
         self.base_url = (base_url or "").rstrip("/")
         self.api_key = api_key or ""
-        self.model = model or DEFAULT_MODEL
+        self.mode = mode if mode in ("api", "chatgpt") else "api"
+        self.state_dir = Path(state_dir) if state_dir else None
+        self.model = model or ("" if self.mode == "chatgpt" else DEFAULT_MODEL)
 
     @property
     def configured(self) -> bool:
+        if self.mode == "chatgpt":
+            from . import siwc
+            return bool(self.state_dir and siwc.status(self.state_dir)["logged_in"])
         return bool(self.api_key and self.base_url)
 
 
@@ -60,7 +68,9 @@ def load_config(state_dir: Path) -> LLMConfig:
     return LLMConfig(
         base_url=os.environ.get("PIPE_LLM_BASE_URL") or llm.get("base_url") or "",
         api_key=os.environ.get("PIPE_LLM_API_KEY") or llm.get("api_key") or "",
-        model=os.environ.get("PIPE_LLM_MODEL") or llm.get("model") or DEFAULT_MODEL,
+        model=os.environ.get("PIPE_LLM_MODEL") or llm.get("model") or "",
+        mode=os.environ.get("PIPE_LLM_MODE") or llm.get("mode") or "api",
+        state_dir=Path(state_dir),
     )
 
 

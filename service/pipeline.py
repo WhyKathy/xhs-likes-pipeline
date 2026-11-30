@@ -94,9 +94,12 @@ def auto_classify(
     if not db_path.exists():
         raise PipelineError(f"缺少源数据库：{db_path}，先跑 db import")
     if not cfg.configured and chat_fn is None:
+        hint = ("chatgpt 模式还没登录，先跑 python3 -m service llm login"
+                if cfg.mode == "chatgpt" else
+                "设置 PIPE_LLM_BASE_URL / PIPE_LLM_API_KEY")
         raise PipelineError(
-            "分类需要 LLM 但没有配置。设置 PIPE_LLM_BASE_URL / PIPE_LLM_API_KEY "
-            "后重跑 --from 2；或先用 tools/review_apply.py 人工补分类"
+            f"分类需要 LLM 但没有配置。{hint} 后重跑 --from 2；"
+            "或先用 tools/review_apply.py 人工补分类"
         )
 
     cats = _categories(state_dir)
