@@ -122,18 +122,33 @@ class InteractiveTest(unittest.TestCase):
     def test_enter_keeps_and_q_stops(self):
         rows = [
             {"大类": "A", "入库": "是"},
-            {"大类": "B", "入库": ""},
+            {"大类": "B", "入库": "否"},
             {"大类": "C", "入库": ""},
+            {"大类": "D", "入库": ""},
         ]
-        answers = iter(["否", "", "q"])
+        answers = iter(["否", "", "", "q"])
 
         def ask(_prompt: str) -> str:
             return next(answers)
 
         out = selection.run_interactive(rows, ask=ask)
         self.assertEqual(out[0]["入库"], "否")
-        self.assertEqual(out[1]["入库"], "")     # 回车沿用
-        self.assertEqual(out[2]["入库"], "")     # q 之后不再问
+        self.assertEqual(out[1]["入库"], "否")   # 回车沿用已有选择
+        self.assertEqual(out[2]["入库"], "否")   # 未定时回车落成否，不留空
+        self.assertEqual(out[3]["入库"], "")     # q 之后不再问
+
+    def test_prompt_shows_current_state(self):
+        rows = [{"大类": "A", "入库": "是"}, {"大类": "B", "入库": ""}]
+        seen: list[str] = []
+        answers = iter(["", ""])
+
+        def ask(prompt: str) -> str:
+            seen.append(prompt)
+            return next(answers)
+
+        selection.run_interactive(rows, ask=ask)
+        self.assertIn("当前：是", seen[0])
+        self.assertIn("回车=否", seen[1])
 
     def test_bad_word_asks_again(self):
         rows = [{"大类": "A", "入库": ""}]
