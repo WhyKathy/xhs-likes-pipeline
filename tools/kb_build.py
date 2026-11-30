@@ -83,10 +83,21 @@ def confirmed(db_path: Path | None = None) -> list[dict]:
         conn.close()
 
 
+TEMPLATE_TOPIC_MAP = ROOT / "templates" / "topic_map.json"
+
+
 def load_topic_map() -> dict:
-    """读主题映射；缺失时按「细类=主题」生成默认表，保证新环境能跑。"""
+    """读主题映射。本地 > 仓库模板 > 按细类兜底，保证新环境 clone 下来就能跑。
+
+    个人改过的映射放在 data/derived/，不进仓库；模板改了只影响使用模板的人。
+    只有两者都没有时才从数据反推——反推出来的表按细类切，主题会很碎。
+    """
     if TOPIC_MAP.exists():
         return json.loads(TOPIC_MAP.read_text(encoding="utf-8"))
+    if TEMPLATE_TOPIC_MAP.exists():
+        tmap = json.loads(TEMPLATE_TOPIC_MAP.read_text(encoding="utf-8"))
+        print(f"[kb] 本地无主题映射，使用仓库模板：{TEMPLATE_TOPIC_MAP.name}")
+        return tmap
     cats = defaultdict(list)
     for m in confirmed():
         cats[m.get("human_final_category", "")].append(m.get("system_suggest_category", ""))
@@ -98,7 +109,7 @@ def load_topic_map() -> dict:
             tmap[cat][s] = [s]
     TOPIC_MAP.parent.mkdir(parents=True, exist_ok=True)
     TOPIC_MAP.write_text(json.dumps(tmap, ensure_ascii=False, indent=1) + "\n", encoding="utf-8")
-    print(f"[kb] 未找到主题映射，已按细类生成默认表：{TOPIC_MAP}")
+    print(f"[kb] 本地与模板都没有，已按细类生成默认表：{TOPIC_MAP}")
     return tmap
 
 
