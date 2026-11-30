@@ -5,9 +5,12 @@
 
 from __future__ import annotations
 
+import http.client
+import http.server
 import json
 import os
 import sys
+import threading
 import unittest
 import urllib.parse
 from pathlib import Path
@@ -261,6 +264,26 @@ class RefreshTest(unittest.TestCase):
 class LoginTest(unittest.TestCase):
     def setUp(self):
         self.state = Path(tmpdir())
+
+    def test_real_callback_reaches_login_loop(self):
+        """回归：handler 写 self.result 时，真实回调永远到不了 login()。"""
+        server = http.server.HTTPServer(("127.0.0.1", 0), siwc._Callback)
+        siwc._Callback.result = {}
+        port = server.server_address[1]
+        thread = threading.Thread(target=server.handle_request, daemon=True)
+        thread.start()
+        try:
+            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+            conn.request("GET", "/auth/callback?code=C&state=S&client_id=oaiapp_x")
+            response = conn.getresponse()
+            response.read()
+            conn.close()
+            thread.join(timeout=5)
+        finally:
+            server.server_close()
+
+        self.assertEqual(siwc._Callback.result.get("code"), "C")
+        self.assertEqual(siwc._Callback.result.get("client_id"), "oaiapp_x")
 
     def test_login_dynamic_registration_saves_issued_client_id(self):
         seen = {}
