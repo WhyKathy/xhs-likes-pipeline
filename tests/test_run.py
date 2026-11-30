@@ -38,7 +38,7 @@ class ComposeTest(unittest.TestCase):
             (self.packs / f"cat__topic__{i:02d}.md").write_text(
                 f"## [{nid}] 标题{i}\n\n正文{i}", encoding="utf-8"
             )
-        self.cfg = classifier.LLMConfig(base_url="http://x", api_key="k", model="m")
+        self.cfg = classifier.LLMConfig(base_url="http://x", api_key="k", model="m", mode="api")
 
     def test_writes_when_all_ids_present(self):
         res = compose.compose_topic(
@@ -88,11 +88,16 @@ class ComposeTest(unittest.TestCase):
 
     def test_unconfigured_llm_errors_clearly(self):
         with self.assertRaises(compose.ComposeError) as cm:
-            compose.chat(classifier.LLMConfig(), "s", "u")
+            compose.chat(classifier.LLMConfig(mode="api"), "s", "u")
         self.assertIn("写稿需要 LLM", str(cm.exception))
 
+    def test_unconfigured_chatgpt_errors_clearly(self):
+        with self.assertRaises(compose.ComposeError) as cm:
+            compose.chat(classifier.LLMConfig(), "s", "u")
+        self.assertIn("llm login", str(cm.exception))
+
     def test_chat_reports_http_error_without_key(self):
-        cfg = classifier.LLMConfig(base_url="http://x", api_key="SECRET_KEY", model="m")
+        cfg = classifier.LLMConfig(base_url="http://x", api_key="SECRET_KEY", model="m", mode="api")
         with patch.object(compose.urllib.request, "urlopen", side_effect=Exception("boom")):
             pass  # 这里只验证失败路径不会把 key 拼进普通异常；实际 HTTPError 在下一测
         self.assertNotIn("SECRET_KEY", cfg.model)
@@ -162,7 +167,7 @@ class AutoClassifyTest(unittest.TestCase):
         conn.close()
 
     def test_pending_becomes_confirmed_with_template_category(self):
-        cfg = classifier.LLMConfig(base_url="http://x", api_key="k", model="m")
+        cfg = classifier.LLMConfig(base_url="http://x", api_key="k", model="m", mode="api")
         calls = []
 
         def fake(s, u):
@@ -178,7 +183,7 @@ class AutoClassifyTest(unittest.TestCase):
         self.assertEqual({r for r in rows}, {("AI与大模型", "confirmed")})
 
     def test_unknown_category_counts_as_failed_and_does_not_write(self):
-        cfg = classifier.LLMConfig(base_url="http://x", api_key="k", model="m")
+        cfg = classifier.LLMConfig(base_url="http://x", api_key="k", model="m", mode="api")
         res = pipeline.auto_classify(
             self.db, self.state, cfg,
             chat_fn=lambda s, u: json.dumps({"category": "瞎编的类", "confidence": "high"}),
@@ -191,8 +196,14 @@ class AutoClassifyTest(unittest.TestCase):
 
     def test_unconfigured_without_fake_errors_clearly(self):
         with self.assertRaises(pipeline.PipelineError) as cm:
-            pipeline.auto_classify(self.db, self.state, classifier.LLMConfig())
+            pipeline.auto_classify(self.db, self.state, classifier.LLMConfig(mode="api"))
         self.assertIn("分类需要 LLM", str(cm.exception))
+
+
+    def test_unconfigured_chatgpt_without_fake_errors_clearly(self):
+        with self.assertRaises(pipeline.PipelineError) as cm:
+            pipeline.auto_classify(self.db, self.state, classifier.LLMConfig())
+        self.assertIn("llm login", str(cm.exception))
 
 
 class SelectionTest(unittest.TestCase):

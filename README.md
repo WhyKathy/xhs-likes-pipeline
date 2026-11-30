@@ -2,7 +2,7 @@
 
 小红书网页版的「赞过」不能搜索，图片里的字搜不到，也导不出来。这个项目在本机跑一条流水线，把赞过的笔记抓成正文、原图和 OCR 文本，给每条素材附一个分类建议。最终分类由人填。
 
-**v1.1.0 已发布。** 真实账号采集 806 条，全部 `ok`，0 条缺媒体。195 项测试在 ubuntu 和 macOS 上通过。仓库不含采集数据，登录态和素材都留在本机。
+**v1.1.0 已发布，v2.x 系列代码已合入 main、待发版。** 真实账号采集 812 条（含增量重跑），全量测试在 ubuntu 和 macOS 上通过。仓库不含采集数据，登录态和素材都留在本机。
 
 它能做什么：
 
@@ -47,10 +47,9 @@ $ python3 -m service stats
 
 ```bash
 pip install -r requirements-ocr.txt     # 图片 OCR：macOS Vision 优先，PaddleOCR 兜底
-export PIPE_LLM_API_KEY=sk-...          # LLM 分类建议（OpenAI 兼容接口）
-export PIPE_LLM_BASE_URL=https://api.openai.com/v1
-export PIPE_LLM_MODEL=gpt-4o-mini
 ```
+
+LLM 默认走 ChatGPT 会员登录，不需要 key：`python3 -m service llm login`，再用 `llm models` 选一个 slug 设为 `PIPE_LLM_MODEL`。要用自己的 key 见下文「一键流水线」一节。
 
 ## 🏷️ 分类
 
@@ -107,7 +106,7 @@ python3 tools/classify_run.py --limit 30   # 先跑 30 篇看效果
 python3 tools/classify_run.py              # 全量；已写过建议的默认跳过
 ```
 
-要配 LLM：设 `PIPE_LLM_BASE_URL` / `PIPE_LLM_API_KEY` / `PIPE_LLM_MODEL`，或在 `data/state/config.json` 写 `llm` 段。没配时脚本报错退出，不写空建议。建议只写 `system_suggest_*`，人工字段一律不动。
+要配 LLM：默认 `chatgpt` 模式，先 `llm login`、`llm models`，再设 `PIPE_LLM_MODEL`；要用 key 则显式设 `PIPE_LLM_MODE=api` 并配 `PIPE_LLM_BASE_URL` / `PIPE_LLM_API_KEY`，也可写进 `data/state/config.json` 的 `llm` 段。没配时脚本报错退出，不写空建议。建议只写 `system_suggest_*`，人工字段一律不动。
 
 没有 key 也能落库：自己逐篇判定写成 TSV（note_id / 分类 / 置信度），用 `tools/classify_apply_self.py` 灌入 `system_suggest_*`，来源标记为 `self`。抽检工具 `tools/classify_audit.py` 按固定 seed 抽 30 篇，判 `adopt` / `rename` / `unusable`，可用率阈值 60%。
 
@@ -144,24 +143,23 @@ python3 -m service summary build --vault ~/Documents/Obsidian/小红书 --apply 
 
 采集完之后，剩下的入库、分类、分包、写稿、组装可以一条命令串起来：
 
-写稿和分类支持两种 LLM 接入方式，选一个就行：
+写稿和分类支持两种 LLM 接入方式，默认走第一种：
 
-**1）API key（默认）**——已有 key 或用中继服务：
-
-```bash
-export PIPE_LLM_MODE=api                      # 默认，可不写
-export PIPE_LLM_BASE_URL=https://你的端点/v1
-export PIPE_LLM_API_KEY=你的key
-export PIPE_LLM_MODEL=模型名
-```
-
-**2）ChatGPT 会员**——不用申请 API key，用你已有的 ChatGPT 账号额度（OpenAI 官方 Sign in with ChatGPT）：
+**1）ChatGPT 会员（默认）**——不用申请 API key，用你已有的 ChatGPT 账号额度（OpenAI 官方 Sign in with ChatGPT）：
 
 ```bash
 python3 -m service llm login                 # 浏览器里用 ChatGPT 账号授权一次
 python3 -m service llm models                # 查这个账号可用的模型 slug
-export PIPE_LLM_MODE=chatgpt
 export PIPE_LLM_MODEL=上面查到的某个 slug
+```
+
+**2）API key**——已有 key 或用中继服务，显式切模式：
+
+```bash
+export PIPE_LLM_MODE=api
+export PIPE_LLM_BASE_URL=https://你的端点/v1
+export PIPE_LLM_API_KEY=你的key
+export PIPE_LLM_MODEL=模型名
 ```
 
 凭据只存本机 `data/state/chatgpt_auth.json`（权限 0600），不进仓库、不进日志。运行 `python3 -m service llm status` 可查登录状态。会员通道走官方 Responses API，不支持调温度参数，图像生成等能力也用不上——写稿只需要文本，不受影响。
@@ -282,7 +280,8 @@ pre-commit install
 | v1.1.0 | OCR 质量测量、分类抽检与补跑、图片浏览器通道、`processing` 回收、CI | 已发布（2026-11-29） |
 | v2.0.0 | 汇总入库（多目标映射 + 每目录索引 + 增量冲突），可选视频 ASR | 汇总入库已实现，视频 ASR 仍可选 |
 | v2.1.0 | 一条命令跑完入库→分类→分包→写稿→组装，类目模板，终端步骤提示 | 代码已合入 main，待发版 |
-| v2.2.0 | ChatGPT 会员登录作为第二种 LLM 接入方式（官方 SIWC + Responses） | [进行中](https://github.com/WhyKathy/xhs-likes-pipeline/milestone/5) |
+| v2.2.0 | ChatGPT 会员登录作为第二种 LLM 接入方式（官方 SIWC + Responses） | 代码已合入 main，待发版 |
+| v2.2.1 | 默认走 ChatGPT 会员模式，api key 改为显式切换；采集与 worker 抢浏览器 profile 时自动重试 | 代码已合入 main，待发版 |
 
 想加东西先开 Issue 说清场景与理由，讨论后再动手，不要直接提实现好的 PR。
 

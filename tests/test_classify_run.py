@@ -61,7 +61,7 @@ class TestApplyOne(unittest.TestCase):
     def setUp(self):
         self.root = Path(tmpdir())
         make_raw(self.root, "n1")
-        self.cfg = classifier.LLMConfig(base_url="https://api.example/v1", api_key="k", model="m1")
+        self.cfg = classifier.LLMConfig(base_url="https://api.example/v1", api_key="k", model="m1", mode="api")
 
     def test_writes_suggestion_only(self):
         with mock.patch.object(classifier, "suggest", return_value=("AI Agent", "high", "m1")):
@@ -119,6 +119,7 @@ class TestCLI(unittest.TestCase):
             "PATH": "/usr/bin:/bin", "HOME": str(self.root),
             "PIPE_LLM_BASE_URL": "https://api.example/v1",
             "PIPE_LLM_API_KEY": "test-key", "PIPE_LLM_MODEL": "m1",
+            "PIPE_LLM_MODE": "api",
         }
         r = subprocess.run(
             [sys.executable, str(ROOT / "tools" / "classify_run.py"),

@@ -15,7 +15,9 @@ from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
+from service import browser as browser_mod  # noqa: E402
 from service.browser import BrowserFetch, classify_guard, harvest, source_url  # noqa: E402
+from tests import tmpdir  # noqa: E402
 
 IMG_ID = "65f0a1c2d3e4f5a6b7c8d9e0"
 
@@ -134,6 +136,51 @@ class TestFetchImage(unittest.TestCase):
         with self.assertRaises(RuntimeError) as e:
             fetcher.fetch_image("https://cdn.example/a")
         self.assertIn("403", str(e.exception))
+
+
+class TestBrowserOpenRetry(unittest.TestCase):
+    """capture 还没关窗时 worker 抢启浏览器：第一次撞锁，第二次要能起来。"""
+
+    def test_retries_when_profile_is_locked(self):
+        calls = []
+
+        class FakePage:
+            def goto(self, *a, **kw):
+                pass
+
+            def wait_for_timeout(self, *a, **kw):
+                pass
+
+        class FakeCtx:
+            pages = [FakePage()]
+
+            def close(self):
+                pass
+
+        class FakeChromium:
+            def launch_persistent_context(self, *a, **kw):
+                calls.append(1)
+                if len(calls) == 1:
+                    raise RuntimeError("正在现有的浏览器会话中打开")
+                return FakeCtx()
+
+        class FakePW:
+            chromium = FakeChromium()
+
+            def stop(self):
+                pass
+
+        def fake_sync_playwright():
+            return mock.Mock(start=lambda: FakePW())
+
+        with mock.patch.object(browser_mod.time, "sleep"), \
+                mock.patch.object(browser_mod, "wait_for_login", return_value="u" * 24), \
+                mock.patch("playwright.sync_api.sync_playwright", fake_sync_playwright):
+            fetcher = BrowserFetch(Path(tmpdir()) / "profile", lambda m: None, headless=True)
+            fetcher.open()
+
+        self.assertEqual(len(calls), 2)
+        self.assertIsNotNone(fetcher._ctx)
 
 
 if __name__ == "__main__":
