@@ -28,7 +28,8 @@ ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from service import library  # noqa: E402
+from service import library, selection  # noqa: E402
+from service.selection import COLUMNS  # noqa: E402
 
 DATA = Path(os.environ.get("PIPE_DATA_DIR") or ROOT / "data").resolve()
 DB = DATA / "state" / "library.sqlite"
@@ -101,32 +102,67 @@ def load_topic_map() -> dict:
 
 
 def cmd_select(args) -> int:
-    """生成大类选择清单。默认全部入库，人工改『入库』列即可。"""
+    """生成大类选择清单。已有勾选原样保留，新增大类留空（不选）。
+
+    归类为空的不进清单——没有分类的素材汇不到任何主题，列出来只会让清单多一行
+    空大类。已有清单存在时只更新条数与样例，人的勾选和目标目录不动。
+    """
     items = confirmed()
-    groups = defaultdict(list)
+    groups: dict[str, list] = defaultdict(list)
+    unclassified = 0
     for m in items:
-        groups[m.get("human_final_category", "")].append(m)
+        cat = (m.get("human_final_category") or "").strip()
+        if not cat:
+            unclassified += 1
+            continue
+        groups[cat].append(m)
+
+    if not groups:
+        print(f"[kb] {len(items)} 条已确认素材都没有分类，清单无从生成")
+        print("     先补分类：tools/review_apply.py 写人工类目，或配 LLM 出建议后复核")
+        return 2
+
+    prev: dict[str, dict] = {}
+    if SELECT_CSV.exists():
+        with SELECT_CSV.open(encoding="utf-8-sig", newline="") as f:
+            for row in csv.DictReader(f):
+                cat = (row.get("大类") or "").strip()
+                if cat:
+                    prev[cat] = row
 
     OUT.mkdir(parents=True, exist_ok=True)
     rows = []
-    for g in sorted(groups, key=lambda x: -len(groups[x])):
+    for g in sorted(groups, key=lambda x: (-len(groups[x]), x)):
         ms = groups[g]
         size = sum(len(m["_text"]) for m in ms)
         samples = " / ".join(m.get("title", "")[:18] for m in ms[:3])
+        old = prev.get(g, {})
         rows.append({
             "大类": g,
             "条数": len(ms),
             "正文KB": round(size / 1024, 1),
+            "主题数": (old.get("主题数") or "").strip(),
             "样例": samples,
-            "入库": "是",
-            "目标目录": g,
+            "入库": (old.get("入库") or "").strip(),
+            "目标目录": (old.get("目标目录") or "").strip() or g,
         })
     with SELECT_CSV.open("w", encoding="utf-8-sig", newline="") as f:
-        w = csv.DictWriter(f, fieldnames=list(rows[0].keys()))
+        w = csv.DictWriter(f, fieldnames=list(COLUMNS), extrasaction="ignore")
         w.writeheader()
         w.writerows(rows)
+
+    kept = sum(1 for r in rows if r["入库"] == "是")
+    fresh = sum(1 for r in rows if not r["入库"])
     print(f"[kb] 已生成 {SELECT_CSV}，{len(rows)} 个大类")
-    print(f"[kb] 改『入库』列为 否 即可排除；改『目标目录』可指定知识库路径")
+    if prev:
+        print(f"[kb] 沿用原有勾选 {kept} 个，新增 {fresh} 个（默认不选）")
+        gone = sorted(set(prev) - set(groups))
+        if gone:
+            print(f"[kb] 库里已无这些大类，清单里已移除：{'、'.join(gone)}")
+    else:
+        print(f"[kb] 全部未勾选，逐个勾： python3 -m service select")
+    if unclassified:
+        print(f"[kb] 另有 {unclassified} 条已确认素材没有分类，不进清单")
     return 0
 
 

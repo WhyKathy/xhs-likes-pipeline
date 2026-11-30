@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import csv
 import sys
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
@@ -167,6 +169,64 @@ class FrontmatterTest(unittest.TestCase):
 
     def test_slug(self):
         self.assertEqual(kb.slug("AI 学习与工程"), "AI_学习与工程")
+
+
+class SelectCmdTest(unittest.TestCase):
+    """生成清单：没有分类不硬写，已有勾选不被冲掉。"""
+
+    def setUp(self):
+        self.root = Path(tmpdir())
+        self.csv = self.root / "derived" / "selection.csv"
+
+    def _run(self, items, prev=None):
+        if prev is not None:
+            self.csv.parent.mkdir(parents=True, exist_ok=True)
+            with self.csv.open("w", encoding="utf-8-sig", newline="") as f:
+                w = csv.DictWriter(
+                    f, fieldnames=["大类", "条数", "正文KB", "样例", "入库", "目标目录"]
+                )
+                w.writeheader()
+                w.writerows(prev)
+        with patch.object(kb, "confirmed", return_value=items), \
+                patch.object(kb, "SELECT_CSV", self.csv), \
+                patch.object(kb, "OUT", self.csv.parent):
+            return kb.cmd_select(None)
+
+    def _rows(self):
+        with self.csv.open(encoding="utf-8-sig", newline="") as f:
+            return list(csv.DictReader(f))
+
+    def test_no_items_writes_nothing(self):
+        self.assertEqual(self._run([]), 2)
+        self.assertFalse(self.csv.exists())
+
+    def test_unclassified_writes_nothing(self):
+        self.assertEqual(self._run([item("a" * 24, "正文", cat="")]), 2)
+        self.assertFalse(self.csv.exists())
+
+    def test_new_categories_start_unselected(self):
+        self.assertEqual(self._run([item("a" * 24, "正文")]), 0)
+        rows = self._rows()
+        self.assertEqual([r["大类"] for r in rows], ["AI与大模型"])
+        self.assertEqual(rows[0]["入库"], "")
+        self.assertEqual(rows[0]["目标目录"], "AI与大模型")
+
+    def test_previous_choice_kept(self):
+        prev = [{"大类": "AI与大模型", "条数": "1", "正文KB": "0.0",
+                 "样例": "旧", "入库": "是", "目标目录": "自定义"}]
+        self.assertEqual(self._run([item("a" * 24, "正文")], prev=prev), 0)
+        rows = self._rows()
+        self.assertEqual(rows[0]["入库"], "是")
+        self.assertEqual(rows[0]["目标目录"], "自定义")
+        self.assertEqual(rows[0]["条数"], "1")
+
+    def test_new_category_added_alongside_old(self):
+        prev = [{"大类": "游戏", "条数": "3", "正文KB": "1.0",
+                 "样例": "旧", "入库": "是", "目标目录": "游戏"}]
+        self._run([item("a" * 24, "正文")], prev=prev)
+        rows = {r["大类"]: r for r in self._rows()}
+        self.assertEqual(rows["AI与大模型"]["入库"], "")
+        self.assertNotIn("游戏", rows)
 
 
 if __name__ == "__main__":

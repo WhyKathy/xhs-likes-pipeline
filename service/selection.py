@@ -13,7 +13,8 @@ import csv
 import json
 from pathlib import Path
 
-COLUMNS = ["大类", "条数", "正文KB", "主题数", "入库", "目标目录"]
+# 清单的列只有这一处定义：kb_build 生成时写同一套，select 改写时不会丢列。
+COLUMNS = ["大类", "条数", "正文KB", "主题数", "样例", "入库", "目标目录"]
 YES = "是"
 NO = "否"
 
