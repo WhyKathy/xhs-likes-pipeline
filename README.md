@@ -140,6 +140,26 @@ python3 -m service summary build --vault ~/Documents/Obsidian/小红书 --apply 
 
 勾选结果落在 `data/derived/selection.csv` 的「入库」列，**程序只认「是」**，填「否」和留空都不进库。清单是唯一开关，换一批大类不需要改代码，重跑 `select` 再 `build` 即可。已经汇总过的 md 不会被重复覆盖：正文段整段替换、你写的补充段原样保留，正文被你手改过则判冲突跳过。
 
+### 一条命令跑完
+
+采集完之后，剩下的入库、分类、分包、写稿、组装可以一条命令串起来：
+
+```bash
+export PIPE_LLM_BASE_URL=https://你的端点/v1
+export PIPE_LLM_API_KEY=你的key
+export PIPE_LLM_MODEL=模型名
+
+python3 -m service run --all --vault ~/Documents/Obsidian/小红书
+```
+
+`--all` 表示全选大类，省掉逐行勾选；想自己选就先跑 `select`，去掉 `--all`。`--dry-run` 只跑到分包，不调 LLM、不写盘。`--from 4` 从第 4 步续跑（分类和分包已完成时用），`--rebuild` 整库重建。
+
+两个步骤人必须参与，代码不代劳：首次 Chrome 扫码登录，以及 md 里 `## 我的补充` 段的内容。
+
+没配 LLM 时 `run` 会在写稿前退出，说清楚缺什么；前几步的产物保留，配好后 `run --from 4` 接着跑，不会重复烧 token。写稿按主题出正文，每个 `note_id` 都要在来源索引里出现，漏了重试一次仍不过就不写盘；一个主题失败不影响其他主题。
+
+类目体系默认用仓库里的 `templates/topic_map.json`，不合用就在 `data/derived/topic_map.json` 写自己的版本覆盖，不用改代码。
+
 ## 🩺 出问题怎么查
 
 先跑 `python3 -m service doctor`。某条采不到正文时，用 `probe` 单独抓它：

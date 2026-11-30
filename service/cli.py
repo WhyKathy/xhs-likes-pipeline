@@ -13,6 +13,7 @@
     python -m service db show ID # 看单篇原文与字段
     python -m service select     # 勾选哪些大类汇总进知识库
     python -m service summary build --vault PATH --apply  # 把正文草稿组装进知识库
+    python -m service run --all --vault PATH  # 一条命令跑完：入库→分类→分包→写稿→入库
 """
 
 from __future__ import annotations
@@ -27,7 +28,7 @@ import threading
 import unicodedata
 from pathlib import Path
 
-from . import __version__, classifier, detail, library, ocr, selection, store, summary
+from . import __version__, classifier, detail, library, ocr, pipeline, selection, store, summary
 from .config import APP_ID, Config, load_or_create_token, pick_port, save_port
 from .httpapi import create_server, serve_in_thread
 from .queue import Queue
@@ -591,6 +592,27 @@ def _print_selection(rows: list[dict]) -> None:
     print(f"\n共 {len(rows)} 个大类，选 {len(yes)} 个")
 
 
+def cmd_run(args) -> int:
+    vault = args.vault or os.environ.get("XHS_VAULT")
+    if not vault:
+        print("✗ 未指定知识库根目录：加 --vault <path>，或设环境变量 XHS_VAULT")
+        return 2
+    if not 0 <= args.from_step <= 5:
+        print("✗ --from 只接受 0–5")
+        return 2
+    try:
+        res = pipeline.run_all(
+            vault, dry_run=args.dry_run, all_cats=args.all,
+            from_step=args.from_step, rebuild=args.rebuild, log=_log,
+        )
+    except pipeline.PipelineError as e:
+        print(f"✗ {e}")
+        return 1
+    print(f"[run] 完成：步骤 {res['steps']}"
+          + ("（dry-run）" if res["dry_run"] else f" → {res['vault']}"))
+    return 0
+
+
 def cmd_summary_build(args) -> int:
     cfg = Config().ensure()
     vault = args.vault or os.environ.get("XHS_VAULT")
@@ -756,6 +778,15 @@ def main(argv: list[str] | None = None) -> int:
     smb.add_argument("--only", help='只处理一个主题，形如 "AI与大模型/面经题库"')
     smb.add_argument("--all-cats", action="store_true", help="忽略勾选清单，处理计划里的全部大类")
     smb.set_defaults(func=cmd_summary_build)
+
+    rn = sub.add_parser("run", help="一条命令跑完：入库→分类→分包→写稿→组装")
+    rn.add_argument("--vault", help="知识库根目录，也可用环境变量 XHS_VAULT")
+    rn.add_argument("--all", action="store_true", help="勾选全部大类，省掉人工勾选")
+    rn.add_argument("--dry-run", action="store_true", help="只跑到分包，不调 LLM、不写盘")
+    rn.add_argument("--from", dest="from_step", type=int, default=0, metavar="步号",
+                    help="从第几步续跑（0–5），前面跳过")
+    rn.add_argument("--rebuild", action="store_true", help="第 1 步整库重建（默认增量）")
+    rn.set_defaults(func=cmd_run)
 
     args = p.parse_args(argv)
     if not getattr(args, "cmd", None):
