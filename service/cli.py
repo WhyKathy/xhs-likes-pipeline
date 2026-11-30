@@ -11,18 +11,20 @@
     python -m service capture    # 开浏览器扫码登录，自动采集赞过页
     python -m service db import  # 把 data/raw 导入源数据库（可重复执行）
     python -m service db show ID # 看单篇原文与字段
+    python -m service summary build --vault PATH --apply  # 把正文草稿组装进知识库
 """
 
 from __future__ import annotations
 
 import argparse
 import json
+import os
 import signal
 import sys
 import threading
 from pathlib import Path
 
-from . import __version__, classifier, detail, library, ocr, store
+from . import __version__, classifier, detail, library, ocr, store, summary
 from .config import APP_ID, Config, load_or_create_token, pick_port, save_port
 from .httpapi import create_server, serve_in_thread
 from .queue import Queue
@@ -513,6 +515,52 @@ def cmd_db_stats(args) -> int:
     return 0
 
 
+def cmd_summary_build(args) -> int:
+    cfg = Config().ensure()
+    vault = args.vault or os.environ.get("XHS_VAULT")
+    if not vault:
+        print("✗ 未指定知识库根目录：加 --vault <path>，或设环境变量 XHS_VAULT")
+        return 2
+    if not Path(vault).is_dir():
+        print(f"✗ 知识库根目录不存在：{vault}")
+        return 2
+
+    derived = cfg.data_dir / "derived"
+    plan = derived / "plan.json"
+    if not plan.exists():
+        print(f"✗ 缺少汇总计划：{plan}")
+        print("  先跑： python3 tools/kb_build.py plan")
+        return 2
+
+    res = summary.build_all(
+        plan,
+        derived / "drafts",
+        Path(vault),
+        cfg.state_dir / "summary_state.json",
+        dry_run=not args.apply,
+        only=args.only,
+    )
+
+    mode = "预演（不写盘）" if res["dry_run"] else "已写入"
+    print(f"[summary] {mode}｜知识库 {vault}")
+    if res["counts"]:
+        parts = " / ".join(f"{k} {v}" for k, v in sorted(res["counts"].items()))
+        print(f"  {parts}")
+    for key, action, path in res["details"]:
+        print(f"  {action:14s} {key}")
+    if res["no_draft"]:
+        print(f"  无草稿跳过（{len(res['no_draft'])}）：")
+        for k in res["no_draft"]:
+            print(f"    {k}")
+    if res["conflicts"]:
+        print(f"  冲突（{len(res['conflicts'])}，未覆盖）：")
+        for k, why in res["conflicts"]:
+            print(f"    {k}：{why}")
+    if res["dry_run"]:
+        print("  写盘要显式加 --apply")
+    return 0 if not res["conflicts"] else 1
+
+
 # ---------------------------------------------------------------- 入口
 
 
@@ -602,6 +650,14 @@ def main(argv: list[str] | None = None) -> int:
 
     dbsst = dbs.add_parser("stats", help="库统计")
     dbsst.set_defaults(func=cmd_db_stats)
+
+    sm = sub.add_parser("summary", help="知识库汇总：把正文草稿组装进 vault")
+    sms = sm.add_subparsers(dest="sm_cmd", required=True)
+    smb = sms.add_parser("build", help="按计划把草稿写进 vault（默认预演）")
+    smb.add_argument("--vault", help="知识库根目录，也可用环境变量 XHS_VAULT")
+    smb.add_argument("--apply", action="store_true", help="实际写盘；不加只预演")
+    smb.add_argument("--only", help='只处理一个主题，形如 "AI与大模型/面经题库"')
+    smb.set_defaults(func=cmd_summary_build)
 
     args = p.parse_args(argv)
     if not getattr(args, "cmd", None):
