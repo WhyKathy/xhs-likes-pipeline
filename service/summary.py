@@ -17,6 +17,7 @@ md 内两段标记是这套保护的基础：
 
 from __future__ import annotations
 
+import csv
 import hashlib
 import json
 import os
@@ -222,6 +223,25 @@ def write_one(
     }
 
 
+def read_selection(path: Path) -> set[str] | None:
+    """读勾选清单，返回标了「是」的大类。
+
+    文件不存在时返回 None，表示「没有清单可依」——调用方决定是报错还是放行。
+    标「否」和空值都不算选：早期版本用 `in` 判断，结果「否」的行照样汇总，
+    等于勾了没用。
+    """
+    p = Path(path)
+    if not p.exists():
+        return None
+    out: set[str] = set()
+    with p.open(encoding="utf-8-sig") as f:
+        for row in csv.DictReader(f):
+            cat = (row.get("大类") or "").strip()
+            if cat and (row.get("入库") or "").strip() == "是":
+                out.add(cat)
+    return out
+
+
 def check_vault(vault: Path, target: str) -> Path:
     """目标目录必须在 vault 内。resolve 后比对前缀，挡住 ../ 与符号链接逃逸。"""
     root = Path(vault).resolve()
@@ -255,12 +275,14 @@ def build_all(
     state_path: Path,
     dry_run: bool = True,
     only: str | None = None,
+    allowed: set[str] | None = None,
     log=None,
 ) -> dict:
     """遍历计划里的主题，把草稿组装进 vault。
 
     草稿约定放 `{drafts}/<大类>/<主题>.md`，内容是正文（含来源索引）。
     没有草稿的主题跳过并报出——空的主题不该产出空文件。
+    `allowed` 是勾选清单里的大类集合；None 表示不按勾选过滤。
     """
     plan = json.loads(Path(plan_path).read_text(encoding="utf-8"))
     state = load_state(Path(state_path))
@@ -270,10 +292,14 @@ def build_all(
     details: list[tuple[str, str, str]] = []
     conflicts: list[tuple[str, str]] = []
     no_draft: list[str] = []
+    unselected: list[str] = []
 
     for (cat, topic), note_ids in sorted(topics_of(plan).items()):
         key = f"{cat}/{topic}"
         if only and only != key:
+            continue
+        if allowed is not None and cat not in allowed:
+            unselected.append(key)
             continue
         target_dir = plan.get("targets", {}).get(cat, {}).get("dir") or cat
         draft = Path(drafts_dir) / cat / f"{slug(topic)}.md"
@@ -317,5 +343,6 @@ def build_all(
         "details": details,
         "conflicts": conflicts,
         "no_draft": no_draft,
+        "unselected": unselected,
         "dry_run": dry_run,
     }

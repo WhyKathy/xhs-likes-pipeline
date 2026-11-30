@@ -195,6 +195,30 @@ class BuildAllTest(unittest.TestCase):
         self.assertIn("双链", res["conflicts"][0][1])
         self.assertFalse((self.vault / "AI与大模型" / "面经题库.md").exists())
 
+    def test_unselected_category_skipped(self):
+        """没在勾选清单里的大类不写盘，也不算「无草稿」。"""
+        self._draft(f"正文 {' '.join(self.ids)}")
+        res = summary.build_all(
+            self.plan,
+            self.drafts,
+            self.vault,
+            self.state_path,
+            dry_run=False,
+            allowed={"别的大类"},
+        )
+        self.assertEqual(res["unselected"], ["AI与大模型/面经题库"])
+        self.assertEqual(res["details"], [])
+        self.assertEqual(res["no_draft"], [])
+        self.assertFalse((self.vault / "AI与大模型" / "面经题库.md").exists())
+
+    def test_allowed_none_means_no_filter(self):
+        self._draft(f"正文 {' '.join(self.ids)}")
+        res = summary.build_all(
+            self.plan, self.drafts, self.vault, self.state_path, dry_run=False, allowed=None
+        )
+        self.assertEqual(res["unselected"], [])
+        self.assertTrue((self.vault / "AI与大模型" / "面经题库.md").exists())
+
 
 if __name__ == "__main__":
     unittest.main()
