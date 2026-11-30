@@ -125,6 +125,21 @@ python3 -m service probe URL # 匿名抓一条笔记，诊断卡在哪一步（�
 
 批量跑队列 / 补 OCR 的脚本：`tools/run_batch.py --help`、`tools/backfill_ocr.py --help`。
 
+### 选类与汇总
+
+源数据进库之后，只有你勾选的大类才会汇总成 md 进 Obsidian：
+
+```bash
+python3 -m service db import                                   # 把 data/raw 导入源数据库（可重复执行）
+python3 -m service select --list                               # 看有哪些大类、多少条
+python3 -m service select                                      # 逐行勾选：是 / 否 / 回车沿用 / q 退出
+python3 -m service select --set "AI与大模型,求职与职场"          # 或者一条命令指定，其余置否
+python3 -m service summary build --vault ~/Documents/Obsidian/小红书           # 预演，不写盘
+python3 -m service summary build --vault ~/Documents/Obsidian/小红书 --apply   # 实际写入
+```
+
+勾选结果落在 `data/derived/selection.csv` 的「入库」列，**程序只认「是」**，填「否」和留空都不进库。清单是唯一开关，换一批大类不需要改代码，重跑 `select` 再 `build` 即可。已经汇总过的 md 不会被重复覆盖：正文段整段替换、你写的补充段原样保留，正文被你手改过则判冲突跳过。
+
 ## 🩺 出问题怎么查
 
 先跑 `python3 -m service doctor`。某条采不到正文时，用 `probe` 单独抓它：

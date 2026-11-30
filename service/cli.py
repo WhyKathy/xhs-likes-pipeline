@@ -11,6 +11,7 @@
     python -m service capture    # 开浏览器扫码登录，自动采集赞过页
     python -m service db import  # 把 data/raw 导入源数据库（可重复执行）
     python -m service db show ID # 看单篇原文与字段
+    python -m service select     # 勾选哪些大类汇总进知识库
     python -m service summary build --vault PATH --apply  # 把正文草稿组装进知识库
 """
 
@@ -19,12 +20,14 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import signal
 import sys
 import threading
+import unicodedata
 from pathlib import Path
 
-from . import __version__, classifier, detail, library, ocr, store, summary
+from . import __version__, classifier, detail, library, ocr, selection, store, summary
 from .config import APP_ID, Config, load_or_create_token, pick_port, save_port
 from .httpapi import create_server, serve_in_thread
 from .queue import Queue
@@ -515,6 +518,76 @@ def cmd_db_stats(args) -> int:
     return 0
 
 
+def cmd_select(args) -> int:
+    cfg = Config().ensure()
+    derived = cfg.data_dir / "derived"
+    path = Path(args.file) if args.file else derived / "selection.csv"
+    rows = selection.load(path)
+    rows, added = selection.refresh(rows, derived / "plan.json")
+    if not rows:
+        print(f"✗ 清单为空且没有汇总计划可依：{path}")
+        print("  先跑： python3 tools/kb_build.py plan")
+        return 2
+
+    if args.list:
+        _print_selection(rows)
+        return 0
+
+    if args.all and args.none:
+        print("✗ --all 与 --none 只能选一个")
+        return 2
+
+    if args.all or args.none:
+        for r in rows:
+            r["入库"] = selection.YES if args.all else selection.NO
+    elif args.set is not None:
+        cats = {c for c in re.split(r"[,，、\s]+", args.set) if c}
+        known = {(r.get("大类") or "").strip() for r in rows}
+        unknown = cats - known
+        if unknown:
+            print(f"✗ 清单里没有这些大类：{'、'.join(sorted(unknown))}")
+            print(f"  可选：{'、'.join(sorted(known))}")
+            return 2
+        for r in rows:
+            r["入库"] = selection.YES if (r.get("大类") or "").strip() in cats else selection.NO
+    else:
+        print(f"逐行勾选（清单：{path}）\n")
+        rows = selection.run_interactive(rows)
+        print()
+
+    selection.save(path, rows)
+    if added:
+        print(f"新增 {len(added)} 个大类（默认不选）：{'、'.join(added)}")
+    _print_selection(rows)
+    print(f"\n已写入 {path}")
+    picked = selection.selected(rows)
+    if not picked:
+        print("提示：一个大类都没选，汇总时不会写任何文件。")
+    return 0
+
+
+def _dw(s: str) -> int:
+    """显示宽度：中文算两格，否则表格对不齐。"""
+    return sum(2 if unicodedata.east_asian_width(c) in "WF" else 1 for c in s)
+
+
+def _pad(s: str, width: int) -> str:
+    return s + " " * max(0, width - _dw(s))
+
+
+def _print_selection(rows: list[dict]) -> None:
+    yes = selection.selected(rows)
+    print(f"{_pad('大类', 20)}{'条数':>6}{'主题':>5}  入库")
+    print("-" * 44)
+    for r in rows:
+        cat = (r.get("大类") or "").strip()
+        if not cat:
+            continue
+        mark = "是" if cat in yes else "—"
+        print(f"{_pad(cat, 20)}{r.get('条数') or '?':>6}{r.get('主题数') or '?':>5}  {mark}")
+    print(f"\n共 {len(rows)} 个大类，选 {len(yes)} 个")
+
+
 def cmd_summary_build(args) -> int:
     cfg = Config().ensure()
     vault = args.vault or os.environ.get("XHS_VAULT")
@@ -532,6 +605,13 @@ def cmd_summary_build(args) -> int:
         print("  先跑： python3 tools/kb_build.py plan")
         return 2
 
+    sel_file = derived / "selection.csv"
+    allowed = None if args.all_cats else selection.selected(selection.load(sel_file))
+    if allowed is not None and not allowed and not sel_file.exists():
+        print(f"✗ 缺少勾选清单：{sel_file}")
+        print("  先定哪些大类入库： python3 -m service select")
+        return 2
+
     res = summary.build_all(
         plan,
         derived / "drafts",
@@ -539,15 +619,20 @@ def cmd_summary_build(args) -> int:
         cfg.state_dir / "summary_state.json",
         dry_run=not args.apply,
         only=args.only,
+        allowed=allowed,
     )
 
     mode = "预演（不写盘）" if res["dry_run"] else "已写入"
     print(f"[summary] {mode}｜知识库 {vault}")
+    if allowed is not None:
+        print(f"  按勾选清单执行，已选 {len(allowed)} 个大类" if allowed else "  勾选清单里没有选中的大类")
     if res["counts"]:
         parts = " / ".join(f"{k} {v}" for k, v in sorted(res["counts"].items()))
         print(f"  {parts}")
     for key, action, path in res["details"]:
         print(f"  {action:14s} {key}")
+    if res["unselected"]:
+        print(f"  未勾选跳过（{len(res['unselected'])} 个主题）")
     if res["no_draft"]:
         print(f"  无草稿跳过（{len(res['no_draft'])}）：")
         for k in res["no_draft"]:
@@ -651,12 +736,22 @@ def main(argv: list[str] | None = None) -> int:
     dbsst = dbs.add_parser("stats", help="库统计")
     dbsst.set_defaults(func=cmd_db_stats)
 
+    sl = sub.add_parser("select", help="勾选哪些大类汇总进知识库")
+    sl.add_argument("--list", action="store_true", help="只看当前清单，不修改")
+    sg = sl.add_mutually_exclusive_group()
+    sg.add_argument("--set", metavar="大类", help="直接指定入库的大类，逗号分隔；未列出的置为否")
+    sg.add_argument("--all", action="store_true", help="全部入库")
+    sg.add_argument("--none", action="store_true", help="全部不入库")
+    sl.add_argument("--file", help="清单路径，默认 data/derived/selection.csv")
+    sl.set_defaults(func=cmd_select)
+
     sm = sub.add_parser("summary", help="知识库汇总：把正文草稿组装进 vault")
     sms = sm.add_subparsers(dest="sm_cmd", required=True)
     smb = sms.add_parser("build", help="按计划把草稿写进 vault（默认预演）")
     smb.add_argument("--vault", help="知识库根目录，也可用环境变量 XHS_VAULT")
     smb.add_argument("--apply", action="store_true", help="实际写盘；不加只预演")
     smb.add_argument("--only", help='只处理一个主题，形如 "AI与大模型/面经题库"')
+    smb.add_argument("--all-cats", action="store_true", help="忽略勾选清单，处理计划里的全部大类")
     smb.set_defaults(func=cmd_summary_build)
 
     args = p.parse_args(argv)
