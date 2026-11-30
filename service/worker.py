@@ -37,26 +37,20 @@ def session_stop_notice(
     return "\n".join(lines)
 
 
-class PermanentFailure(Exception):
-    """重试无意义的失败（无 token、缺正文结构）。直接记 invalid。"""
+def _query_param(url: str, key: str, default: str) -> str:
+    try:
+        vals = parse_qs(urlparse(url).query).get(key) or []
+    except ValueError:
+        return default
+    return vals[0] if vals else default
 
 
 def token_of(url: str) -> str:
-    try:
-        q = parse_qs(urlparse(url).query)
-    except ValueError:
-        return ""
-    vals = q.get("xsec_token") or []
-    return vals[0] if vals else ""
+    return _query_param(url, "xsec_token", "")
 
 
 def source_of(url: str) -> str:
-    try:
-        q = parse_qs(urlparse(url).query)
-    except ValueError:
-        return "pc_user"
-    vals = q.get("xsec_source") or []
-    return vals[0] if vals else "pc_user"
+    return _query_param(url, "xsec_source", "pc_user")
 
 
 class Pipeline:
@@ -132,8 +126,6 @@ class Pipeline:
 
         try:
             html = self._fetch(note_id, token, source_of(source_url))
-        except PermanentFailure as e:
-            return self._write_invalid(note_id, source_url, capture_via, str(e))
         except detail.NoteUnavailable as e:
             # 单条不可浏览（token 过期/已删除/300031）。不是环境问题：
             # 记 invalid 等下一次采集拿到新 token 时由 enqueue 复活，

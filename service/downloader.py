@@ -1,8 +1,8 @@
 """媒体直链下载。
 
-按 PRD §5.3：图片/封面走普通 GET，不带凭证、不带 Referer——
+按 PRD §5.3：图片/封面默认走普通 GET，不带凭证、不带 Referer——
 两个参考实现（Obsidian 导入插件、XHS-Downloader）都是这么做的，说明 CDN 侧不校验来源。
-如果哪天开始校验，这里会成片失败，特征是"正文成功、图片全 403"，worker 会落到 partial。
+若 CDN 开始校验返回 403，会降级走浏览器登录态通道；两路都失败才落 partial。
 """
 
 from __future__ import annotations

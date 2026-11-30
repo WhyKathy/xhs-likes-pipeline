@@ -141,17 +141,6 @@ class IngestClient:
 # ---------------------------------------------------------------- 浏览器
 
 
-def _logged_in(ctx) -> bool:
-    """仅用于诊断输出，不作为登录判据（见 probe_login 的注释）。"""
-    try:
-        for c in ctx.cookies():
-            if c.get("name") == "web_session" and c.get("value"):
-                return True
-    except Exception:
-        return False
-    return False
-
-
 _UID_JS = """
 () => {
   // __INITIAL_STATE__ 是 Vue 的响应式对象：真正的值包在 ref 里，

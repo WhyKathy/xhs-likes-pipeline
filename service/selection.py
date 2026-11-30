@@ -131,7 +131,7 @@ def parse_answer(text: str) -> bool | None:
 
 def current_choice(row: dict[str, str]) -> bool:
     """这行当前的取舍。空值按「否」——新增大类默认不入库。"""
-    return (row.get("入库") or "").strip() == YES
+    return is_selected(row)
 
 
 def prompt_hint(default: bool) -> str:

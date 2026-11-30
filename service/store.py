@@ -116,7 +116,7 @@ def images_dir(root: Path, note_id: str) -> Path:
     return note_dir(root, note_id) / "images"
 
 
-def atomic_write_text(path: Path, text: str, encoding: str = "utf-8") -> None:
+def _atomic_write(path: Path, data: str | bytes, *, encoding: str = "utf-8") -> None:
     """先写同目录临时文件再 os.replace。
 
     直接 open(w) 时若进程被杀，会留下半个文件；而半个 meta.json 比没有 meta.json 更糟 ——
@@ -126,25 +126,9 @@ def atomic_write_text(path: Path, text: str, encoding: str = "utf-8") -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp = tempfile.mkstemp(dir=str(path.parent), prefix=".tmp_", suffix=path.suffix)
     try:
-        with os.fdopen(fd, "w", encoding=encoding, newline="\n") as f:
-            f.write(text)
-            f.flush()
-            os.fsync(f.fileno())
-        os.replace(tmp, path)
-    except BaseException:
-        try:
-            os.unlink(tmp)
-        except OSError:
-            pass
-        raise
-
-
-def atomic_write_bytes(path: Path, data: bytes) -> None:
-    path = Path(path)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp = tempfile.mkstemp(dir=str(path.parent), prefix=".tmp_", suffix=path.suffix)
-    try:
-        with os.fdopen(fd, "wb") as f:
+        mode = "wb" if isinstance(data, bytes) else "w"
+        kwargs = {} if isinstance(data, bytes) else {"encoding": encoding, "newline": "\n"}
+        with os.fdopen(fd, mode, **kwargs) as f:
             f.write(data)
             f.flush()
             os.fsync(f.fileno())
@@ -155,6 +139,14 @@ def atomic_write_bytes(path: Path, data: bytes) -> None:
         except OSError:
             pass
         raise
+
+
+def atomic_write_text(path: Path, text: str, encoding: str = "utf-8") -> None:
+    _atomic_write(path, text, encoding=encoding)
+
+
+def atomic_write_bytes(path: Path, data: bytes) -> None:
+    _atomic_write(path, data)
 
 
 def write_meta(root: Path, note_id: str, meta: dict) -> Path:
@@ -342,14 +334,6 @@ def pop_stashed_comments(state_dir: Path, note_id: str) -> list[dict]:
             p.unlink()
         except OSError:
             pass
-
-
-def clear_stash(state_dir: Path, note_id: str) -> None:
-    p = comments_stash_path(state_dir, note_id)
-    try:
-        p.unlink()
-    except OSError:
-        pass
 
 
 def archive_html(root: Path, note_id: str, html: str) -> None:

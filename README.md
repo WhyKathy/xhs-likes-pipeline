@@ -148,9 +148,8 @@ python3 -m service summary build --vault ~/Documents/Obsidian/小红书 --apply 
 **1）ChatGPT 会员（默认）**——不用申请 API key，用你已有的 ChatGPT 账号额度（OpenAI 官方 Sign in with ChatGPT）：
 
 ```bash
-python3 -m service llm login                 # 生成授权地址（立即返回，不挂进程）
-# 浏览器打开该地址授权，把地址栏跳回的完整地址贴回来：
-python3 -m service llm login --callback-url 'http://127.0.0.1:1455/auth/callback?code=...&state=...'
+python3 -m service llm login                 # 前台监听本地回调并打开浏览器，授权完自动完成
+python3 -m service llm login --no-browser    # 终端里只打印地址、不开浏览器时用
 python3 -m service llm models                # 查这个账号可用的模型 slug
 export PIPE_LLM_MODEL=上面查到的某个 slug
 ```
@@ -166,11 +165,16 @@ export PIPE_LLM_MODEL=模型名
 
 凭据只存本机 `data/state/chatgpt_auth.json`（权限 0600），不进仓库、不进日志。运行 `python3 -m service llm status` 可查登录状态。会员通道走官方 Responses API，不支持调温度参数，图像生成等能力也用不上——写稿只需要文本，不受影响。
 
-授权成功的回调会跳回 `127.0.0.1` 的本地端口；如果浏览器显示「无法访问此网站」，说明等回调的进程已退出——**不用重新授权**，把地址栏那个完整地址复制回来补完即可：
+默认登录会先启动本地回调监听再打开浏览器，只占当前这一个前台命令，不开后台任务；授权成功后命令自动结束。
+
+只有显式用 `--no-wait` 时才不监听。那种模式下浏览器跳回会显示「无法访问此网站」，把地址栏完整地址贴回来补完即可，不用重新授权：
 
 ```bash
+python3 -m service llm login --no-wait
 python3 -m service llm login --callback-url 'http://127.0.0.1:端口/auth/callback?code=...&state=...'
 ```
+
+授权链接和 PKCE 状态按 `state` 分别落盘；必须用发起那条链接时生成的本机状态补完，不能用另一套代码或另一条链接的回调地址。
 
 授权状态保存在本机，只在这一次、这台机器上有效；`code` 用过一次即作废。会员通道走官方 Responses API，不支持调温度参数——写稿只需要文本，不受影响。
 

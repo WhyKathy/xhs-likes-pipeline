@@ -41,10 +41,6 @@ def _paddle_available() -> bool:
     return True
 
 
-def available() -> bool:
-    return _vision_available() or _paddle_available()
-
-
 def backend() -> str:
     """当前实际使用的后端名。写进 pipeline_version，日后能分辨数据出自哪套引擎。"""
     if _vision_available():

@@ -75,23 +75,6 @@ def load_creds(state_dir: Path) -> dict:
     return data if isinstance(data, dict) else {}
 
 
-def save_creds(state_dir: Path, data: dict) -> None:
-    """原子写；Unix 上权限 0600。凭据不进日志。"""
-    path = cred_path(state_dir)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(path.name + ".tmp")
-    tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
-    try:
-        os.chmod(tmp, 0o600)
-    except OSError:
-        pass  # Windows 没有 POSIX 权限，文件仍在本机私有目录
-    os.replace(tmp, path)
-    try:
-        os.chmod(path, 0o600)
-    except OSError:
-        pass
-
-
 def clear_creds(state_dir: Path) -> None:
     try:
         cred_path(state_dir).unlink()
@@ -106,6 +89,7 @@ def _pending_path(state_dir: Path, state: str = "") -> Path:
 
 
 def _atomic_write(path: Path, data: dict) -> None:
+    """原子写 JSON，Unix 上权限 0600；Windows 无 POSIX 权限，文件仍在本机私有目录。"""
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_name(path.name + ".tmp")
     tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
@@ -118,6 +102,11 @@ def _atomic_write(path: Path, data: dict) -> None:
         os.chmod(path, 0o600)
     except OSError:
         pass
+
+
+def save_creds(state_dir: Path, data: dict) -> None:
+    """写凭据；凭据不进日志。"""
+    _atomic_write(cred_path(state_dir), data)
 
 
 def save_pending(state_dir: Path, data: dict) -> None:
@@ -136,8 +125,6 @@ def save_pending(state_dir: Path, data: dict) -> None:
 def load_pending(state_dir: Path, state: str = "") -> dict:
     state = (state or "").strip()
     path = _pending_path(state_dir, state)
-    if state and not path.exists():
-        return {}
     if not path.exists():
         return {}
     try:
@@ -147,11 +134,23 @@ def load_pending(state_dir: Path, state: str = "") -> dict:
     return data if isinstance(data, dict) else {}
 
 
-def clear_pending(state_dir: Path) -> None:
-    try:
-        _pending_path(state_dir).unlink()
-    except FileNotFoundError:
-        pass
+def clear_pending(state_dir: Path, state: str = "") -> None:
+    """清掉本次授权的 pending；按 state 清理，不误删别的授权。"""
+    state = (state or "").strip()
+    paths = [_pending_path(state_dir, state)] if state else [_pending_path(state_dir)]
+    default = _pending_path(state_dir)
+    if state and default not in paths:
+        try:
+            data = json.loads(default.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            data = {}
+        if not data or data.get("state") == state:
+            paths.append(default)
+    for path in paths:
+        try:
+            path.unlink()
+        except FileNotFoundError:
+            pass
 
 
 def status(state_dir: Path) -> dict:
@@ -280,6 +279,8 @@ class _Callback(http.server.BaseHTTPRequestHandler):
 
 def _exchange_code(state_dir: Path, result: dict, pending: dict) -> dict:
     """用回调参数 + 落盘的 PKCE 状态换 token。回调自动收到和手动贴 URL 都走这里。"""
+    if not pending:
+        raise SIWCError("回调 state 不匹配或授权状态不在本机，已丢弃这次授权")
     state = pending.get("state") or ""
     verifier = pending.get("verifier") or ""
     host = pending.get("host") or ""
@@ -297,14 +298,16 @@ def _exchange_code(state_dir: Path, result: dict, pending: dict) -> dict:
         raise SIWCError("回调里没有 authorization code")
 
     new_client = (result.get("client_id") or "").strip()
-    if issued:
-        if new_client and new_client != issued:
-            raise SIWCError("回调返回的 client_id 与已保存的不一致，已丢弃")
-        client_id = issued
-    else:
-        if not new_client:
-            raise SIWCError("注册回调没有返回 client_id，注册未完成")
-        client_id = new_client
+    if issued and new_client and new_client != issued:
+        raise SIWCError("回调返回的 client_id 与已保存的不一致，已丢弃")
+    # dynamic_agent_client 只是首次注册入口，官方明确要求用它换不到 token。
+    # 新注册从回调里取 issued client_id；再授权回调可能省略，用本机保存的。
+    client_id = issued or new_client
+    if not client_id or client_id == DYNAMIC_CLIENT:
+        raise SIWCError(
+            "注册未完成：回调没有返回可用的 client_id，不能用 dynamic_agent_client 换 token；"
+            "请重新运行 llm login 完成授权"
+        )
 
     token = _post_form(TOKEN_URL, {
         "grant_type": "authorization_code",
@@ -332,7 +335,7 @@ def _exchange_code(state_dir: Path, result: dict, pending: dict) -> dict:
     if not fresh["access_token"]:
         raise SIWCError("token 响应里没有 access_token")
     save_creds(state_dir, fresh)
-    clear_pending(state_dir)
+    clear_pending(state_dir, state)
     return status(state_dir)
 
 
@@ -353,12 +356,14 @@ def login_from_callback(state_dir: Path, callback_url: str) -> dict:
 
 
 def login(state_dir: Path, *, open_browser: bool = True,
-          wait: bool = False, timeout: float = 600.0, ask=None) -> dict | None:
+          wait: bool = True, timeout: float = 300.0, ask=None) -> dict | None:
     """OAuth 动态注册 + PKCE + loopback 回调。
 
-    wait=False（默认）：只生成授权地址并落盘状态后立即返回 None，不留后台
-    等待进程；用户在浏览器授权后，用 login_from_callback() 贴回地址换 token。
-    wait=True：在本进程里等回调并直接换 token（交互式终端可用）。
+    wait=True（默认）：先在本进程启动 127.0.0.1 回调监听，再打开浏览器，
+    授权完成后直接换 token。只占一个前台命令，不开后台任务。
+
+    wait=False：只生成授权地址并落盘状态后立即返回 None。这个模式没有监听，
+    浏览器跳回会显示「无法访问」，需要用 login_from_callback() 贴回地址。
     """
     creds = load_creds(state_dir)
     host = _ensure_host_id(creds)
@@ -369,21 +374,23 @@ def login(state_dir: Path, *, open_browser: bool = True,
     client_id = issued or DYNAMIC_CLIENT
     save_creds(state_dir, creds)  # 先落 host_id，保证同一 host 稳定
 
+    say = ask or (lambda text: print(text, file=sys.stderr, flush=True))
     if wait:
+        # 官方要求先起 listener 再开浏览器；否则回调必然 ERR_CONNECTION_REFUSED。
         server = http.server.HTTPServer(("127.0.0.1", 0), _Callback)
         _Callback.result = {}
         port = server.server_address[1]
         redirect = f"http://127.0.0.1:{port}/auth/callback"
         server.timeout = timeout
+        say(f"本地回调监听已启动：{redirect}")
     else:
-        # 不等回调：端口只作为 redirect_uri 的一部分写进授权地址和落盘状态。
-        # 用户贴回的完整回调地址里 code 与 state 都在，换 token 不需要端口活着。
         server = None
         redirect = "http://127.0.0.1:1455/auth/callback"
 
     # 授权状态先落盘：进程退出、端口没接住时，仍能用 --callback-url 补完。
     save_pending(state_dir, {
         "state": state,
+        "nonce": nonce,
         "verifier": verifier,
         "host": host,
         "redirect": redirect,
@@ -407,9 +414,8 @@ def login(state_dir: Path, *, open_browser: bool = True,
         params["agent_name_hint"] = AGENT_NAME
     url = AUTHORIZE_URL + "?" + urllib.parse.urlencode(params)
 
-    say = ask or (lambda text: print(text, file=sys.stderr, flush=True))
     if wait:
-        say("浏览器里用 ChatGPT 账号授权；回调只监听本机 127.0.0.1。")
+        say("浏览器里用 ChatGPT 账号授权；完成后会自动回到这个终端。")
     if open_browser:
         try:
             webbrowser.open(url)
@@ -419,12 +425,14 @@ def login(state_dir: Path, *, open_browser: bool = True,
     else:
         say("复制下面这个地址到浏览器：")
     say(url)
-    say("授权后浏览器跳回 127.0.0.1 若显示「无法访问」，这是正常的，不用重试：")
-    say("把地址栏那个完整地址复制回来，运行：")
-    say("  python3 -m service llm login --callback-url '<地址>'")
+
     if not wait:
+        say("这个模式没有本地监听，浏览器跳回会显示「无法访问」；这是正常的。")
+        say("把地址栏那个完整地址复制回来，运行：")
+        say("  python3 -m service llm login --callback-url '<地址>'")
         return None
 
+    say("超时或没跳回时，也可以把浏览器地址栏的完整地址贴回来补完。")
     # 浏览器可能先请求 favicon 等非回调路径；只把 /auth/callback 算数。
     deadline = time.time() + timeout
     while not _Callback.result and time.time() < deadline:
@@ -438,7 +446,7 @@ def login(state_dir: Path, *, open_browser: bool = True,
             "若浏览器地址栏有 127.0.0.1.../auth/callback?code=... 的完整地址，"
             "运行 python3 -m service llm login --callback-url '<地址>' 补完"
         )
-    return _exchange_code(state_dir, result, load_pending(state_dir))
+    return _exchange_code(state_dir, result, load_pending(state_dir, result.get("state", "")))
 
 
 # ---------------------------------------------------------------- token

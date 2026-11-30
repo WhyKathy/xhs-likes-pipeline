@@ -17,13 +17,13 @@ md 内两段标记是这套保护的基础：
 
 from __future__ import annotations
 
-import csv
 import hashlib
 import json
 import os
 import re
-from datetime import datetime
 from pathlib import Path
+
+from . import store
 
 GEN_BEGIN = "<!-- generated:begin -->"
 GEN_END = "<!-- generated:end -->"
@@ -37,10 +37,6 @@ MANUAL_STUB = "## 我的补充"
 # 冲突类型：说清「为什么没写」，人才能决定要不要强写
 CONFLICT_MANUAL_DOC = "manual_doc"      # 文件存在但没有任何标记，判为人工文档
 CONFLICT_EDITED = "generated_edited"    # 有标记但 generated 段被手工改过
-
-
-def now_iso() -> str:
-    return datetime.now().astimezone().isoformat(timespec="seconds")
 
 
 def sha256(text: str) -> str:
@@ -141,7 +137,7 @@ def write_one(
     幂等就没了。
     """
     md_path = Path(md_path)
-    now = now_iso()
+    now = store.now_iso()
     new_hash = sha256(generated)
 
     if not md_path.exists():
@@ -175,6 +171,7 @@ def write_one(
     prev = state["topics"].get(key)
     old_gen_hash = sha256(parsed["generated"])
     cur_manual_hash = sha256(parsed["manual"])
+    relocated = prev is not None and prev.get("md_path") != str(md_path)
 
     if prev is None:
         # 没有 state 记录就无法判断这段有没有被人改过。首次纳管：把当前内容记为基线，
@@ -201,7 +198,12 @@ def write_one(
         if prev is not None and prev.get("manual_hash") != cur_manual_hash:
             if not dry_run:
                 state["topics"][key]["manual_hash"] = cur_manual_hash
+                if relocated:
+                    state["topics"][key]["md_path"] = str(md_path)
             return {"action": "manual_only", "reason": "正文未变，仅登记人工补充"}
+        # vault 换根后内容可能一字未改；正文不用重写，但状态必须落到新路径。
+        if relocated and not dry_run:
+            state["topics"][key]["md_path"] = str(md_path)
         return {"action": prefix + "unchanged", "reason": "内容一致，未写盘"}
 
     text = compose(
@@ -221,25 +223,6 @@ def write_one(
         "action": prefix + ("would_update" if dry_run else "updated"),
         "reason": "替换 generated 段",
     }
-
-
-def read_selection(path: Path) -> set[str] | None:
-    """读勾选清单，返回标了「是」的大类。
-
-    文件不存在时返回 None，表示「没有清单可依」——调用方决定是报错还是放行。
-    标「否」和空值都不算选：早期版本用 `in` 判断，结果「否」的行照样汇总，
-    等于勾了没用。
-    """
-    p = Path(path)
-    if not p.exists():
-        return None
-    out: set[str] = set()
-    with p.open(encoding="utf-8-sig") as f:
-        for row in csv.DictReader(f):
-            cat = (row.get("大类") or "").strip()
-            if cat and (row.get("入库") or "").strip() == "是":
-                out.add(cat)
-    return out
 
 
 def check_vault(vault: Path, target: str) -> Path:

@@ -67,6 +67,16 @@ class WriteOneTest(unittest.TestCase):
         r2 = summary.write_one(self.md, "正文", {"topic": "A/B"}, self.st, "A/B", dry_run=False)
         self.assertEqual(r2["action"], "unchanged")
 
+    def test_unchanged_updates_relocated_path(self):
+        old = self.dir / "old" / "B.md"
+        new = self.dir / "new" / "B.md"
+        summary.write_one(old, "正文", {"topic": "A/B"}, self.st, "A/B", dry_run=False)
+        new.parent.mkdir(parents=True, exist_ok=True)
+        new.write_text(old.read_text(encoding="utf-8"), encoding="utf-8")
+        r = summary.write_one(new, "正文", {"topic": "A/B"}, self.st, "A/B", dry_run=False)
+        self.assertEqual(r["action"], "unchanged")
+        self.assertEqual(self.st["topics"]["A/B"]["md_path"], str(new))
+
     def test_manual_edit_kept(self):
         summary.write_one(self.md, "正文", {"topic": "A/B"}, self.st, "A/B", dry_run=False)
         self.md.write_text(

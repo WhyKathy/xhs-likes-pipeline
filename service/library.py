@@ -12,11 +12,9 @@ FTS 用普通虚表（不用 external content）是有意的：external content 
 
 from __future__ import annotations
 
-import hashlib
 import json
 import re
 import sqlite3
-from datetime import datetime
 from pathlib import Path
 from typing import Any, Iterator
 
@@ -24,7 +22,7 @@ from . import store
 
 # 库只收这两种：ok 是真拿到了，partial 是正文在、附图或 OCR 缺一部分。
 # invalid 与占位页（已删除/私密）不入库，它们没有可查的价值。
-IMPORT_STATUS = ("ok", "partial")
+IMPORT_STATUS = store.DONE_STATUS
 
 SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS notes (
@@ -103,10 +101,6 @@ _READONLY_HEAD = re.compile(r"(?is)^\s*(select|with)\b")
 _WRITE_WORD = re.compile(
     r"(?i)\b(insert|update|delete|drop|alter|create|attach|detach|pragma|vacuum|reindex|replace)\b"
 )
-
-
-def now_iso() -> str:
-    return datetime.now().astimezone().isoformat(timespec="seconds")
 
 
 # ---------------------------------------------------------------- 连接与建表
@@ -260,13 +254,15 @@ def _unchanged(conn: sqlite3.Connection, rec: dict) -> bool:
     """比对库内现状与待写记录。全等才算没变——只看 content_hash 会漏掉
     「媒体补齐了」「复核状态改了」「映射改了」这三种变化。"""
     row = conn.execute(
-        "SELECT rowid, * FROM notes WHERE note_id = ?", (rec["note_id"],)
+        "SELECT * FROM notes WHERE note_id = ?", (rec["note_id"],)
     ).fetchone()
     if row is None:
         return False
     for col in _COLS:
         if col in ("raw_text", "ocr_text", "comments_text"):
-            continue  # 正文体积大，用 content_hash 代表即可
+            # 三列大文本跳过：靠 content_hash 与其余标量列的变化间接触发重写。
+            # content_hash 只覆盖 title+desc，单独改 OCR 不会触发，这是已知取舍。
+            continue
         if row[col] != rec[col]:
             return False
     got_media = [r[0] for r in conn.execute(
@@ -287,7 +283,7 @@ def _unchanged(conn: sqlite3.Connection, rec: dict) -> bool:
 
 def _upsert(conn: sqlite3.Connection, rec: dict) -> None:
     nid = rec["note_id"]
-    values = [rec[c] for c in _COLS] + [now_iso()]
+    values = [rec[c] for c in _COLS] + [store.now_iso()]
     placeholders = ", ".join("?" for _ in _COLS)
     updates = ", ".join(f"{c}=excluded.{c}" for c in _COLS if c != "note_id")
 

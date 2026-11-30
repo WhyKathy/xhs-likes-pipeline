@@ -163,7 +163,7 @@ def cmd_select(args) -> int:
         w.writeheader()
         w.writerows(rows)
 
-    kept = sum(1 for r in rows if r["入库"] == "是")
+    kept = sum(1 for r in rows if selection.is_selected(r))
     fresh = sum(1 for r in rows if not r["入库"])
     print(f"[kb] 已生成 {SELECT_CSV}，{len(rows)} 个大类")
     if prev:
@@ -193,7 +193,7 @@ def read_selection(path: Path | None = None) -> dict[str, str]:
             cat = (r.get("大类") or "").strip()
             if not cat:
                 continue
-            if (r.get("入库") or "").strip() != "是":
+            if not selection.is_selected(r):
                 continue
             target = (r.get("目标目录") or "").strip()
             out[cat] = target or cat
@@ -513,7 +513,7 @@ def cmd_scaffold(args) -> int:
 
     made = 0
     for (cat, topic), packs in by_topic.items():
-        md = OUT / cat / f"{slug(topic)}.md"
+        md = DRAFTS / cat / f"{slug(topic)}.md"
         if md.exists():
             continue
         note_ids = [n for p in packs for n in p["notes"]]

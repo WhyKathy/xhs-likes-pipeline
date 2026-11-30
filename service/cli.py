@@ -1,19 +1,8 @@
-"""命令行入口。
+"""命令行入口。完整子命令与参数见 `python -m service --help`。
 
-    python -m service serve      # 启动服务（默认）
-    python -m service doctor     # 环境自检
-    python -m service stats      # 队列统计
-    python -m service dead       # 列出失效条目
-    python -m service revive     # 重新排队失效条目
-    python -m service refetch    # 重新排队「已完成但媒体没落全」的条目
-    python -m service reparse    # 用存档 HTML 重新解析（改了解析规则后回填）
-    python -m service probe URL  # 匿名抓一条笔记，诊断卡在哪一步（不写数据）
-    python -m service capture    # 开浏览器扫码登录，自动采集赞过页
-    python -m service db import  # 把 data/raw 导入源数据库（可重复执行）
-    python -m service db show ID # 看单篇原文与字段
-    python -m service select     # 勾选哪些大类汇总进知识库
-    python -m service summary build --vault PATH --apply  # 把正文草稿组装进知识库
-    python -m service run --all --vault PATH  # 一条命令跑完：入库→分类→分包→写稿→入库
+最常用的两条：
+    python -m service run --all --vault PATH   # 一条命令跑完：入库→分类→分包→写稿→入库
+    python -m service llm login                # 用 ChatGPT 会员登录（免 API key）
 """
 
 from __future__ import annotations
@@ -539,10 +528,6 @@ def cmd_select(args) -> int:
         _print_selection(rows)
         return 0
 
-    if args.all and args.none:
-        print("✗ --all 与 --none 只能选一个")
-        return 2
-
     if args.all or args.none:
         for r in rows:
             r["入库"] = selection.YES if args.all else selection.NO
@@ -609,7 +594,7 @@ def cmd_llm_login(args) -> int:
         print(f"✗ {e}")
         return 1
     if st is None:
-        print("授权地址已生成并保存在本机；完成浏览器授权后，")
+        print("--no-wait 模式：授权地址与 PKCE 状态已保存在本机；完成浏览器授权后，")
         print("把地址栏的完整地址用 --callback-url 贴回来即可完成登录。")
         return 0
     print(f"已登录｜套餐额度：{'可用' if st['plan_allowed'] else '未授权'}")
@@ -838,8 +823,10 @@ def main(argv: list[str] | None = None) -> int:
     li = ls.add_parser("login", help="用 ChatGPT 账号登录，授权会员额度")
     li.add_argument("--no-browser", action="store_true", help="不自动开浏览器，只打印授权地址")
     li.add_argument("--callback-url", help="回调没接住时，贴回浏览器地址栏的完整授权地址")
-    li.add_argument("--wait", action="store_true",
-                    help="在本进程等待回调并直接完成（会挂起；默认只生成地址，不等待）")
+    li.add_argument("--wait", dest="wait", action="store_true", default=True,
+                    help=argparse.SUPPRESS)
+    li.add_argument("--no-wait", dest="wait", action="store_false",
+                    help="不启动本地回调监听，只生成地址并手动贴回；默认会在前台监听直到授权完成")
     li.set_defaults(func=cmd_llm_login)
     lm = ls.add_parser("models", help="列出当前账号可用的模型 slug")
     lm.set_defaults(func=cmd_llm_models)

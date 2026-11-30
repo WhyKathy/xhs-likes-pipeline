@@ -256,7 +256,7 @@ class Queue:
             out = {s: 0 for s in _STATUSES}
             for r in rows:
                 out[r["status"]] = r["n"]
-            out["total"] = sum(v for k, v in out.items() if k != "total")
+            out["total"] = sum(out.values())
             return out
 
     def list_by_status(self, status: str, limit: int = 200) -> list[dict]:

@@ -15,7 +15,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-from . import classifier, compose, config, selection, summary, term
+from . import classifier, compose, config, selection, term
 
 ROOT = Path(__file__).resolve().parent.parent
 
@@ -116,7 +116,7 @@ def auto_classify(
         conn.close()
 
     out = {"classified": 0, "skipped": 0, "failed": 0}
-    updates: list[tuple[str, str]] = []
+    updates: list[tuple[str, str, str]] = []
     for nid, title, raw, ocr in rows:
         payload = f"标题：{title or '（无）'}\n正文：\n{(raw or '')[:2000]}\n图片文字：\n{(ocr or '')[:1000]}"
         try:
@@ -157,7 +157,7 @@ def run_all(
     log=None,
     reporter: term.Reporter | None = None,
 ) -> dict:
-    """按 0→5 顺序执行。dry_run 只跑到第 3 步，不调 LLM、不写盘。"""
+    """按 0→5 顺序执行。dry_run 跑完 step 0–3（到勾选与分包），不调 LLM、不写知识库。"""
     report = reporter or term.Reporter.from_log(log)
     cfg = config.Config().ensure()
     vault = Path(os.path.expanduser(str(vault))).resolve()

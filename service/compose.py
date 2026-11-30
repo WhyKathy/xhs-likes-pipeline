@@ -20,7 +20,8 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 
-from . import classifier, siwc, summary
+from . import classifier, siwc
+from .summary import missing_ids, slug, topics_of
 
 SYSTEM_PROMPT = """你在给一个人的小红书收藏做主题汇总。素材是多条笔记，正文里可能有 OCR 识别出的图片文字。
 
@@ -112,11 +113,6 @@ def _clean(text: str) -> str:
     return text.strip()
 
 
-def missing_ids(text: str, note_ids: list[str]) -> list[str]:
-    """对账：正文里没出现的 note_id。与 summary.missing_ids 同口径。"""
-    return summary.missing_ids(text, note_ids)
-
-
 def topic_payload(packs: list[Path], topic: str, note_ids: list[str],
                   retry_missing: list[str] | None = None) -> str:
     """把主题的所有分片拼成一次调用的 user 输入。
@@ -201,10 +197,10 @@ def build_drafts(
     """按计划写全部主题的草稿。单个主题失败不影响其余。"""
     say = log or (lambda *a: None)
     plan = json.loads(Path(plan_path).read_text(encoding="utf-8"))
-    from .summary import slug, topics_of
+    topic_ids = topics_of(plan)
 
     groups: dict[tuple[str, str], list[Path]] = {}
-    for (cat, topic), ids in topics_of(plan).items():
+    for cat, topic in topic_ids:
         key = f"{cat}/{topic}"
         if only and only != key:
             continue
@@ -216,7 +212,7 @@ def build_drafts(
     failures: list[tuple[str, str]] = []
     for (cat, topic), packs in sorted(groups.items()):
         key = f"{cat}/{topic}"
-        ids = topics_of(plan)[(cat, topic)]
+        ids = topic_ids[(cat, topic)]
         say(f"写稿 {key}（{len(ids)} 条 / {len(packs)} 片）")
         try:
             res = compose_topic(
