@@ -20,7 +20,7 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 
-from . import classifier, summary
+from . import classifier, siwc, summary
 
 SYSTEM_PROMPT = """你在给一个人的小红书收藏做主题汇总。素材是多条笔记，正文里可能有 OCR 识别出的图片文字。
 
@@ -53,10 +53,21 @@ def chat(cfg: classifier.LLMConfig, system: str, user: str,
     失败抛 ComposeError，不带异常文本里的 key。大素材 + 长输出，超时给得宽松。
     """
     if not cfg.configured:
+        if cfg.mode == "chatgpt":
+            raise ComposeError("chatgpt 模式还没登录：先跑 python3 -m service llm login")
         raise ComposeError(
             "写稿需要 LLM 但没有配置。设置 PIPE_LLM_BASE_URL / PIPE_LLM_API_KEY "
             "（或写进 data/state/config.json 的 llm 段）后重跑 --from 4"
         )
+    if cfg.mode == "chatgpt":
+        try:
+            return siwc.chat(
+                system, user, cfg.model, cfg.state_dir,
+                timeout=timeout,
+            )
+        except siwc.SIWCError as e:
+            raise ComposeError(str(e)) from None
+
     body = json.dumps({
         "model": cfg.model,
         "temperature": temperature,

@@ -144,11 +144,31 @@ python3 -m service summary build --vault ~/Documents/Obsidian/小红书 --apply 
 
 采集完之后，剩下的入库、分类、分包、写稿、组装可以一条命令串起来：
 
+写稿和分类支持两种 LLM 接入方式，选一个就行：
+
+**1）API key（默认）**——已有 key 或用中继服务：
+
 ```bash
+export PIPE_LLM_MODE=api                      # 默认，可不写
 export PIPE_LLM_BASE_URL=https://你的端点/v1
 export PIPE_LLM_API_KEY=你的key
 export PIPE_LLM_MODEL=模型名
+```
 
+**2）ChatGPT 会员**——不用申请 API key，用你已有的 ChatGPT 账号额度（OpenAI 官方 Sign in with ChatGPT）：
+
+```bash
+python3 -m service llm login                 # 浏览器里用 ChatGPT 账号授权一次
+python3 -m service llm models                # 查这个账号可用的模型 slug
+export PIPE_LLM_MODE=chatgpt
+export PIPE_LLM_MODEL=上面查到的某个 slug
+```
+
+凭据只存本机 `data/state/chatgpt_auth.json`（权限 0600），不进仓库、不进日志。运行 `python3 -m service llm status` 可查登录状态。会员通道走官方 Responses API，不支持调温度参数，图像生成等能力也用不上——写稿只需要文本，不受影响。
+
+配置好后：
+
+```bash
 python3 -m service run --all --vault ~/Documents/Obsidian/小红书
 ```
 
@@ -196,7 +216,7 @@ python3 -m service probe 'https://www.xiaohongshu.com/explore/xxxxxxxx?xsec_toke
 **风控**：连续跑几十分钟可能被转去验证页。三层处理：读不到正文就降速 1.5 倍，连续 3 篇失败就停机，识别到验证页立刻把作业放回队列且不消耗重试次数。恢复时先冷却半小时，再跑 `python3 -m service serve` 接着处理队列，不用重新采集。限速只降低概率，不能消除风控。
 
 ```bash
-python3 -m unittest discover -s tests -t .   # 195 项，全离线，不需要登录
+python3 -m unittest discover -s tests -t .   # 300+ 项，全离线，不需要登录
 ```
 
 ## 🚫 它不做什么
@@ -205,14 +225,14 @@ python3 -m unittest discover -s tests -t .   # 195 项，全离线，不需要�
 - **不复现签名**：不逆向 `x-s` / `x-t`，不调私有接口，不碰验证码。
 - **不把登录态交给服务代码**：cookie / `a1` / `web_session` 只在本机 Chrome profile 里，服务代码不读、不导出、不写日志。
 - **不替你做分类**：系统只给建议和置信度，分类权、迁移权、落库权都在人手上。
-- **一期不做**：视频 ASR、管理界面、汇总入库到知识库（见版本路线）。
+- **不做**：视频 ASR（可选二期）、管理界面。汇总入库已由 `run` 完成，见「一条命令跑完」。
 
 ## 🔒 数据边界
 
 仓库里只有代码与方法。以下内容由 `.gitignore` + pre-commit 钩子双层拦截：
 
 ```text
-data/            采集产物（正文、图片、OCR、meta、评论）与浏览器 profile
+data/            采集产物（正文、图片、OCR、meta、评论）、浏览器 profile、ChatGPT OAuth 凭据
 internal/        立项、PRD、流程规范、设计说明
 *.log  logs/     日志
 .env  .env.*     环境与密钥
@@ -260,7 +280,9 @@ pre-commit install
 | --- | --- | --- |
 | v1.0.0 | 采集 → 解析 → 媒体下载 → OCR → 分类建议 → 人工闸门。真实账号 806 条全量归档 | 已发布（2026-11-29） |
 | v1.1.0 | OCR 质量测量、分类抽检与补跑、图片浏览器通道、`processing` 回收、CI | 已发布（2026-11-29） |
-| v2.0.0 | 汇总入库（多目标映射 + 每目录索引 + 增量冲突），可选视频 ASR | [未开始](https://github.com/WhyKathy/xhs-likes-pipeline/milestone/3) |
+| v2.0.0 | 汇总入库（多目标映射 + 每目录索引 + 增量冲突），可选视频 ASR | 汇总入库已实现，视频 ASR 仍可选 |
+| v2.1.0 | 一条命令跑完入库→分类→分包→写稿→组装，类目模板，终端步骤提示 | 代码已合入 main，待发版 |
+| v2.2.0 | ChatGPT 会员登录作为第二种 LLM 接入方式（官方 SIWC + Responses） | [进行中](https://github.com/WhyKathy/xhs-likes-pipeline/milestone/5) |
 
 想加东西先开 Issue 说清场景与理由，讨论后再动手，不要直接提实现好的 PR。
 
