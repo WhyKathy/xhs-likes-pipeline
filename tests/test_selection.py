@@ -119,40 +119,45 @@ class ParseAnswerTest(unittest.TestCase):
 
 
 class InteractiveTest(unittest.TestCase):
-    def test_enter_keeps_and_q_stops(self):
+    def test_enter_takes_marked_default(self):
         rows = [
             {"大类": "A", "入库": "是"},
             {"大类": "B", "入库": "否"},
             {"大类": "C", "入库": ""},
             {"大类": "D", "入库": ""},
         ]
-        answers = iter(["否", "", "", "q"])
+        answers = iter(["n", "", "", "q"])
 
         def ask(_prompt: str) -> str:
             return next(answers)
 
         out = selection.run_interactive(rows, ask=ask)
-        self.assertEqual(out[0]["入库"], "否")
-        self.assertEqual(out[1]["入库"], "否")   # 回车沿用已有选择
-        self.assertEqual(out[2]["入库"], "否")   # 未定时回车落成否，不留空
+        self.assertEqual(out[0]["入库"], "否")   # n 改掉原来的是
+        self.assertEqual(out[1]["入库"], "否")   # 回车取 [y/N]
+        self.assertEqual(out[2]["入库"], "否")   # 未定回车落成否
         self.assertEqual(out[3]["入库"], "")     # q 之后不再问
 
-    def test_prompt_shows_current_state(self):
+    def test_hint_marks_default_in_brackets(self):
+        self.assertEqual(selection.prompt_hint(True), "[Y/n]")
+        self.assertEqual(selection.prompt_hint(False), "[y/N]")
+
         rows = [{"大类": "A", "入库": "是"}, {"大类": "B", "入库": ""}]
         seen: list[str] = []
-        answers = iter(["", ""])
+        answers = iter(["", "y"])
 
         def ask(prompt: str) -> str:
             seen.append(prompt)
             return next(answers)
 
-        selection.run_interactive(rows, ask=ask)
-        self.assertIn("当前：是", seen[0])
-        self.assertIn("回车=否", seen[1])
+        out = selection.run_interactive(rows, ask=ask)
+        self.assertIn("[Y/n]", seen[0])
+        self.assertIn("[y/N]", seen[1])
+        self.assertNotIn("是", seen[0].splitlines()[-1])   # 提示行里不出现中文答案
+        self.assertEqual(out[0]["入库"], "是")
 
     def test_bad_word_asks_again(self):
         rows = [{"大类": "A", "入库": ""}]
-        answers = iter(["maybe", "是"])
+        answers = iter(["maybe", "y"])
 
         def ask(_prompt: str) -> str:
             return next(answers)

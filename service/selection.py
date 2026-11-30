@@ -128,31 +128,36 @@ def parse_answer(text: str) -> bool | None:
     return None
 
 
-def run_interactive(rows: list[dict[str, str]], ask=input) -> list[dict[str, str]]:
-    """逐行问。已有选择时回车沿用，没有时回车算「否」；q 随时退出，已答的保留。
+def current_choice(row: dict[str, str]) -> bool:
+    """这行当前的取舍。空值按「否」——新增大类默认不入库。"""
+    return (row.get("入库") or "").strip() == YES
 
-    没有旧值时「沿用」等于什么都没发生，看起来像没生效，所以直接把未定落成
-    「否」——默认不入库，与清单里新增大类留空的保守口径一致。
+
+def prompt_hint(default: bool) -> str:
+    """按惯例把默认值写在方括号里：大写那个就是回车的结果。"""
+    return "[Y/n]" if default else "[y/N]"
+
+
+def run_interactive(rows: list[dict[str, str]], ask=input) -> list[dict[str, str]]:
+    """逐行问，回车取方括号里大写的那个；q 随时退出，已答的保留。
+
+    提示只用 `[Y/n]` / `[y/N]`，不再写中文——这是 `apt`、`pip uninstall`、
+    `gh` 一类命令的通行写法，一眼能看出回车会得到什么。中文「是」「否」
+    仍然认，只是不出现在提示里。
     """
     for i, r in enumerate(rows, 1):
         cat = (r.get("大类") or "").strip()
         if not cat:
             continue
-        cur = (r.get("入库") or "").strip()
-        known = cur in (YES, NO)
-        tip = f"当前：{cur}，回车沿用" if known else "当前：未定，回车=否"
-        head = f"[{i}/{len(rows)}] {cat}  {r.get('条数') or '?'} 条 / {r.get('主题数') or '?'} 主题  {tip}"
+        default = current_choice(r)
+        head = f"[{i}/{len(rows)}] {cat}  {r.get('条数') or '?'} 条 / {r.get('主题数') or '?'} 主题"
         while True:
-            ans = ask(f"{head}\n  入库？(是 / 否 / q 退出) ").strip()
+            ans = ask(f"{head}\n  入库？{prompt_hint(default)} ").strip()
             if ans.lower() == "q":
                 return rows
-            if not ans:
-                if not known:
-                    r["入库"] = NO
-                break
-            v = parse_answer(ans)
+            v = default if not ans else parse_answer(ans)
             if v is None:
-                print("  只认 是 / 否 / q，或直接回车")
+                print("  只认 y / n / q，或直接回车")
                 continue
             r["入库"] = YES if v else NO
             break

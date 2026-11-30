@@ -132,7 +132,7 @@ python3 -m service probe URL # 匿名抓一条笔记，诊断卡在哪一步（�
 ```bash
 python3 -m service db import                                   # 把 data/raw 导入源数据库（可重复执行）
 python3 -m service select --list                               # 看有哪些大类、多少条
-python3 -m service select                                      # 逐行勾选：是 / 否 / 回车沿用 / q 退出
+python3 -m service select                                      # 逐行勾选：y / n / 回车取方括号里大写那个 / q 退出
 python3 -m service select --set "AI与大模型,求职与职场"          # 或者一条命令指定，其余置否
 python3 -m service summary build --vault ~/Documents/Obsidian/小红书           # 预演，不写盘
 python3 -m service summary build --vault ~/Documents/Obsidian/小红书 --apply   # 实际写入
