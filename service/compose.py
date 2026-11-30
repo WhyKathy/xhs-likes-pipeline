@@ -157,7 +157,7 @@ def compose_topic(
             break
         retries = attempt + 1
         if attempt == 0:
-            say(f"    对账不过（漏 {len(lost)} 条 id／双链），重试一次")
+            say(f"对账不过（漏 {len(lost)} 条 id／双链），重试一次")
 
     lost = missing_ids(text, note_ids)
     if lost:
@@ -206,7 +206,7 @@ def build_drafts(
     for (cat, topic), packs in sorted(groups.items()):
         key = f"{cat}/{topic}"
         ids = topics_of(plan)[(cat, topic)]
-        say(f"  写稿 {key}（{len(ids)} 条 / {len(packs)} 片）")
+        say(f"写稿 {key}（{len(ids)} 条 / {len(packs)} 片）")
         try:
             res = compose_topic(
                 packs, topic, ids, cfg,
@@ -218,8 +218,8 @@ def build_drafts(
         out[res["action"]] = out.get(res["action"], 0) + 1
         if res["action"] == "failed":
             failures.append((key, res["reason"]))
-            say(f"    失败：{res['reason']}")
+            say(f"失败：{res['reason']}")
         else:
-            say(f"    {res['action']}：{res['reason']}")
+            say(f"{res['action']}：{res['reason']}")
 
     return {"counts": out, "failures": failures, "topics": len(groups)}

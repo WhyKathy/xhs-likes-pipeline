@@ -28,7 +28,7 @@ import threading
 import unicodedata
 from pathlib import Path
 
-from . import __version__, classifier, detail, library, ocr, pipeline, selection, store, summary
+from . import __version__, classifier, detail, library, ocr, pipeline, selection, store, summary, term
 from .config import APP_ID, Config, load_or_create_token, pick_port, save_port
 from .httpapi import create_server, serve_in_thread
 from .queue import Queue
@@ -594,22 +594,21 @@ def _print_selection(rows: list[dict]) -> None:
 
 def cmd_run(args) -> int:
     vault = args.vault or os.environ.get("XHS_VAULT")
+    report = term.Reporter()
     if not vault:
-        print("✗ 未指定知识库根目录：加 --vault <path>，或设环境变量 XHS_VAULT")
+        report.error("未指定知识库根目录：加 --vault <path>，或设环境变量 XHS_VAULT")
         return 2
     if not 0 <= args.from_step <= 5:
-        print("✗ --from 只接受 0–5")
+        report.error("--from 只接受 0–5")
         return 2
     try:
-        res = pipeline.run_all(
+        pipeline.run_all(
             vault, dry_run=args.dry_run, all_cats=args.all,
-            from_step=args.from_step, rebuild=args.rebuild, log=_log,
+            from_step=args.from_step, rebuild=args.rebuild, reporter=report,
         )
     except pipeline.PipelineError as e:
-        print(f"✗ {e}")
+        report.error(str(e))
         return 1
-    print(f"[run] 完成：步骤 {res['steps']}"
-          + ("（dry-run）" if res["dry_run"] else f" → {res['vault']}"))
     return 0
 
 
