@@ -9,6 +9,7 @@ import http.client
 import http.server
 import json
 import os
+import subprocess
 import sys
 import threading
 import unittest
@@ -288,12 +289,54 @@ class RefreshTest(unittest.TestCase):
             with self.assertRaises(siwc.SIWCError) as cm:
                 siwc.access_token(self.state)
         self.assertIn("llm login", str(cm.exception))
-        self.assertFalse(siwc.cred_path(self.state).exists())
+        self.assertEqual(siwc.load_creds(self.state), {"client_id": "oaiapp_x"})
+
+    def test_refresh_waits_for_another_process_then_reads_replacement(self):
+        siwc.save_creds(self.state, {
+            "access_token": "OLD", "refresh_token": "OLD_REFRESH",
+            "client_id": "oaiapp_x", "expires_at": 0,
+        })
+        self.assertTrue(siwc.status(self.state)["needs_refresh"])
+        script = """
+import sys
+from pathlib import Path
+from unittest.mock import patch
+from service import siwc
+print("ready", flush=True)
+with patch.object(siwc, "_post_form", side_effect=AssertionError("must reuse replacement")):
+    assert siwc.access_token(Path(sys.argv[1])) == "NEW"
+"""
+        child = None
+        try:
+            with siwc._credential_lock(self.state):
+                child = subprocess.Popen(
+                    [sys.executable, "-c", script, str(self.state)], cwd=ROOT,
+                    stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                )
+                self.assertEqual(child.stdout.readline(), "ready\n")
+                with self.assertRaises(subprocess.TimeoutExpired):
+                    child.wait(timeout=0.25)
+                siwc.save_creds(self.state, {
+                    "access_token": "NEW", "refresh_token": "NEW_REFRESH",
+                    "client_id": "oaiapp_x", "expires_at": siwc.time.time() + 3600,
+                })
+            _, errors = child.communicate(timeout=5)
+            self.assertEqual(child.returncode, 0, errors)
+            self.assertFalse(siwc.status(self.state)["needs_refresh"])
+        finally:
+            if child is not None and child.poll() is None:
+                child.kill()
+                child.communicate()
 
 
 class LoginTest(unittest.TestCase):
     def setUp(self):
         self.state = Path(tmpdir())
+        browser_open = patch.object(
+            siwc.webbrowser, "open", side_effect=AssertionError("OAuth tests must not open a real browser"),
+        )
+        browser_open.start()
+        self.addCleanup(browser_open.stop)
 
     def test_real_callback_reaches_login_loop(self):
         """回归：handler 写 self.result 时，真实回调永远到不了 login()。"""
@@ -614,7 +657,7 @@ class LoginTest(unittest.TestCase):
         with patch.object(siwc.http.server, "HTTPServer", FakeServer), \
                 patch.object(siwc.urllib.request, "urlopen", fake_urlopen):
             with self.assertRaises(siwc.SIWCError) as cm:
-                siwc.login(self.state, wait=True, ask=capture_say)
+                siwc.login(self.state, open_browser=False, wait=True, ask=capture_say)
         self.assertIn("chatgpt.tokens.use.direct", str(cm.exception))
         self.assertFalse(siwc.load_creds(self.state).get("access_token"))
 

@@ -12,17 +12,18 @@ import base64
 import hashlib
 import http.server
 import json
-import os
 import secrets
 import sys
-import threading
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
 import webbrowser
+from contextlib import contextmanager
 from pathlib import Path
+
+from . import store
 
 AUTHORIZE_URL = "https://auth.openai.com/api/accounts/authorize"
 TOKEN_URL = "https://auth.openai.com/api/accounts/oauth/token"
@@ -43,10 +44,8 @@ USAGE_ERRORS = {
 RELOGIN_ERRORS = {
     "invalid_grant", "invalid_refresh_token", "token_expired",
     "refresh_token_expired", "refresh_token_invalidated", "refresh_token_reused",
-    "invalid_client", "subscription_sharing_invalid_user",
 }
 MAX_TEXT = 16 * 1024 * 1024
-_lock = threading.Lock()
 
 
 class SIWCError(RuntimeError):
@@ -76,10 +75,22 @@ def load_creds(state_dir: Path) -> dict:
 
 
 def clear_creds(state_dir: Path) -> None:
+    creds = load_creds(state_dir)
+    identity = {key: creds[key] for key in ("client_id", "ext_agent_host_id", "model") if key in creds}
+    if identity:
+        save_creds(state_dir, identity)
+    else:
+        cred_path(state_dir).unlink(missing_ok=True)
+
+
+@contextmanager
+def _credential_lock(state_dir: Path):
+    """Keep token reads and writes serialized across CLI processes."""
     try:
-        cred_path(state_dir).unlink()
-    except FileNotFoundError:
-        pass
+        with store.file_lock(cred_path(state_dir).with_suffix(".lock")):
+            yield
+    except OSError:
+        raise SIWCError("无法访问本地 ChatGPT 凭据，请检查状态目录权限") from None
 
 
 def _pending_path(state_dir: Path, state: str = "") -> Path:
@@ -89,19 +100,7 @@ def _pending_path(state_dir: Path, state: str = "") -> Path:
 
 
 def _atomic_write(path: Path, data: dict) -> None:
-    """原子写 JSON，Unix 上权限 0600；Windows 无 POSIX 权限，文件仍在本机私有目录。"""
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(path.name + ".tmp")
-    tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
-    try:
-        os.chmod(tmp, 0o600)
-    except OSError:
-        pass
-    os.replace(tmp, path)
-    try:
-        os.chmod(path, 0o600)
-    except OSError:
-        pass
+    store.atomic_write_text(path, json.dumps(data, ensure_ascii=False, indent=2))
 
 
 def save_creds(state_dir: Path, data: dict) -> None:
@@ -158,8 +157,13 @@ def status(state_dir: Path) -> dict:
     c = load_creds(state_dir)
     scopes = set(c.get("scopes") or [])
     model = (c.get("model") or "").strip()
+    expires = c.get("expires_at")
+    expires_soon = isinstance(expires, (int, float)) and expires - time.time() <= 60
+    expires_passed = isinstance(expires, (int, float)) and expires <= time.time()
+    refreshable = bool(c.get("refresh_token") and c.get("client_id") not in (None, "", DYNAMIC_CLIENT))
     return {
-        "logged_in": bool(c.get("access_token") or c.get("refresh_token")),
+        "logged_in": refreshable or bool(c.get("access_token") and not expires_passed),
+        "needs_refresh": refreshable and (expires_soon or not c.get("access_token")),
         "plan_allowed": PLAN_SCOPE in scopes,
         "client_id": bool(c.get("client_id")),
         "host_id": bool(c.get("ext_agent_host_id")),
@@ -199,13 +203,17 @@ def _raise_http_error(e: urllib.error.HTTPError) -> None:
     if not isinstance(obj, dict):
         obj = {}
     code = _error_code(obj)
+    if code == "subscription_sharing_usage_unavailable":
+        raise SIWCError("ChatGPT 套餐用量暂时无法查询，请稍后重试", code) from None
     if e.code == 429 and code in USAGE_ERRORS:
         raise SIWCError(
             "ChatGPT 套餐额度或本应用限额已用尽，到 https://chatgpt.com/settings/usage 查看；不自动重试",
             code,
         ) from None
-    if code in RELOGIN_ERRORS or e.code == 401:
-        raise SIWCError(f"OpenAI 授权失效（HTTP {e.code}，{code or '未授权'}），请重跑 llm login", code) from None
+    if code == "invalid_client":
+        raise SIWCError("OpenAI 无法识别这份 OAuth 客户端，请检查客户端配置", code) from None
+    if e.code == 401:
+        raise SIWCError(f"OpenAI 未接受请求的身份或权限（HTTP 401，{code or '未知原因'}）", code) from None
     detail = obj.get("detail") if isinstance(obj.get("detail"), str) else ""
     raise SIWCError(f"OpenAI 返回错误：{detail or code or f'HTTP {e.code}'}（HTTP {e.code}）", code) from None
 
@@ -334,7 +342,8 @@ def _exchange_code(state_dir: Path, result: dict, pending: dict) -> dict:
     }
     if not fresh["access_token"]:
         raise SIWCError("token 响应里没有 access_token")
-    save_creds(state_dir, fresh)
+    with _credential_lock(state_dir):
+        save_creds(state_dir, fresh)
     clear_pending(state_dir, state)
     return status(state_dir)
 
@@ -365,14 +374,15 @@ def login(state_dir: Path, *, open_browser: bool = True,
     wait=False：只生成授权地址并落盘状态后立即返回 None。这个模式没有监听，
     浏览器跳回会显示「无法访问」，需要用 login_from_callback() 贴回地址。
     """
-    creds = load_creds(state_dir)
-    host = _ensure_host_id(creds)
+    with _credential_lock(state_dir):
+        creds = load_creds(state_dir)
+        host = _ensure_host_id(creds)
+        issued = (creds.get("client_id") or "").strip()
+        save_creds(state_dir, creds)
+    client_id = issued or DYNAMIC_CLIENT
     verifier, challenge = _pkce()
     state = _b64url(secrets.token_bytes(24))
     nonce = _b64url(secrets.token_bytes(24))
-    issued = (creds.get("client_id") or "").strip()
-    client_id = issued or DYNAMIC_CLIENT
-    save_creds(state_dir, creds)  # 先落 host_id，保证同一 host 稳定
 
     say = ask or (lambda text: print(text, file=sys.stderr, flush=True))
     if wait:
@@ -452,13 +462,13 @@ def login(state_dir: Path, *, open_browser: bool = True,
 # ---------------------------------------------------------------- token
 
 
-def access_token(state_dir: Path, *, force: bool = False) -> str:
-    """过期前刷新；刷新串行化并原子写回，避免撞轮换中的 refresh token。"""
-    with _lock:
+def access_token(state_dir: Path) -> str:
+    """Read and refresh rotating credentials under the shared process lock."""
+    with _credential_lock(state_dir):
         creds = load_creds(state_dir)
         token = (creds.get("access_token") or "").strip()
         expires = float(creds.get("expires_at") or 0)
-        if token and not force and expires - time.time() > 60:
+        if token and expires - time.time() > 60:
             return token
         refresh = (creds.get("refresh_token") or "").strip()
         client = (creds.get("client_id") or "").strip()

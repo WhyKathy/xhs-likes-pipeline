@@ -56,10 +56,17 @@ def main(argv: list[str] | None = None) -> int:
         cfg, queue, enable_ocr=True, enable_llm=False, log=log,
         fetcher=fetcher, media_fallback=fetcher.fetch_image,
     )
+    with fetcher.session() as available:
+        if not available:
+            log("Chrome 正在使用，等采集或详情任务结束后重试。")
+            return 1
+        return run_batch(pipe, queue, args.limit)
+
+
+def run_batch(pipe: Pipeline, queue: Queue, limit: int) -> int:
     log(f"OCR  {'可用: ' + pipe.ocr_note if pipe.ocr_ok else '未启用/不可用: ' + pipe.ocr_note}")
 
     start = queue.stats()
-    limit = args.limit
     log(f"开始：{start}" + (f"（本次上限 {limit} 条）" if limit else ""))
 
     t0 = time.monotonic()
@@ -104,10 +111,6 @@ def main(argv: list[str] | None = None) -> int:
     except Exception:
         log("异常退出：\n" + traceback.format_exc())
     finally:
-        try:
-            fetcher.close()
-        except Exception:
-            pass
         log(f"结束：处理 {n} 条，耗时 {(time.monotonic() - t0) / 60:.1f} 分钟")
         log(f"最终：{queue.stats()}")
     return 0

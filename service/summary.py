@@ -19,7 +19,6 @@ from __future__ import annotations
 
 import hashlib
 import json
-import os
 import re
 from pathlib import Path
 
@@ -30,13 +29,21 @@ GEN_END = "<!-- generated:end -->"
 MAN_BEGIN = "<!-- manual:begin -->"
 MAN_END = "<!-- manual:end -->"
 
+_MARKERS = (GEN_BEGIN, GEN_END, MAN_BEGIN, MAN_END)
+_MARKER = re.compile(r"^(" + "|".join(map(re.escape, _MARKERS)) + r")(?=\r?$)", re.M)
+_FRONTMATTER = re.compile(r"\A---\r?\n(.*?)^---[ \t]*(?:\r?\n|\Z)", re.M | re.S)
+_META_KEYS = ("type", "topic", "category", "generated_at", "notes", "generated_hash")
+DRAFT_INPUT = "<!-- draft-input: {} -->"
+_DRAFT_HEADER = re.compile(r"\A<!-- draft-input: (sha256:[0-9a-f]{64}) -->\r?\n")
+
 NOTE_ID_RE = re.compile(r"\b[0-9a-f]{24}\b")
 
 MANUAL_STUB = "## 我的补充"
 
 # 冲突类型：说清「为什么没写」，人才能决定要不要强写
-CONFLICT_MANUAL_DOC = "manual_doc"      # 文件存在但没有任何标记，判为人工文档
-CONFLICT_EDITED = "generated_edited"    # 有标记但 generated 段被手工改过
+CONFLICT_MANUAL_DOC = "manual_doc"          # 文件存在但没有任何标记，判为人工文档
+CONFLICT_EDITED = "generated_edited"        # 有标记但 generated 段被手工改过
+CONFLICT_UNTERMINATED = "section_unterminated"  # 标记不成对，段边界无法确定
 
 
 def sha256(text: str) -> str:
@@ -47,45 +54,69 @@ def sha256(text: str) -> str:
 
 
 def parse(text: str) -> dict:
-    """切出 frontmatter / generated 段 / manual 段。
-
-    三段都可能缺：新文件没有标记，人工文档一段标记都没有。
-    """
-    front, rest = "", text
-    if text.startswith("---\n"):
-        end = text.find("\n---", 4)
-        if end >= 0:
-            front = text[4:end].strip()
-            rest = text[end + 4:]
-
-    def section(begin: str, end_mark: str) -> str:
-        i = rest.find(begin)
-        if i < 0:
-            return ""
-        j = rest.find(end_mark, i + len(begin))
-        if j < 0:
-            return ""
-        return rest[i + len(begin):j].strip("\n")
-
-    return {
-        "front": front,
-        "generated": section(GEN_BEGIN, GEN_END),
-        "manual": section(MAN_BEGIN, MAN_END),
-        "has_generated": GEN_BEGIN in rest,
-        "has_manual": MAN_BEGIN in rest,
+    """Find sections without losing the original Markdown offsets."""
+    front = _FRONTMATTER.match(text)
+    markers = list(_MARKER.finditer(text, front.end() if front else 0))
+    order = tuple(m.group(1) for m in markers)
+    parsed = {
+        "front": front.group(1).strip() if front else "",
+        "front_span": front.span(1) if front else None,
+        "has_generated": GEN_BEGIN in order,
+        "generated": "" if not markers else None,
+        "manual": "" if not markers else None,
     }
+    if order == _MARKERS:
+        g_begin, g_end, m_begin, m_end = markers
+        parsed["generated_span"] = (g_begin.end(), g_end.start())
+        parsed["generated"] = text[g_begin.end():g_end.start()].replace("\r\n", "\n").strip("\n")
+        parsed["manual"] = text[m_begin.end():m_end.start()].replace("\r\n", "\n").strip("\n")
+    return parsed
+
+
+def _meta_fields(meta: dict) -> dict[str, str]:
+    return {key: f"{key}: {meta[key]}" for key in _META_KEYS if key in meta}
 
 
 def compose(meta: dict, generated: str, manual: str) -> str:
-    """按固定版式组装。manual 段为空时留空节，重算时不会把它补成别的内容。"""
-    lines = ["---"]
-    for k in ("type", "topic", "category", "generated_at", "notes", "generated_hash"):
-        if k in meta:
-            lines.append(f"{k}: {meta[k]}")
-    lines += ["---", GEN_BEGIN, generated.strip("\n"), GEN_END, "", MAN_BEGIN]
-    body = manual.strip("\n") or MANUAL_STUB
-    lines += [body, MAN_END, ""]
-    return "\n".join(lines)
+    """Render a new summary."""
+    fields = _meta_fields(meta)
+    return "\n".join([
+        "---", *fields.values(), "---", GEN_BEGIN, generated.strip("\n"), GEN_END,
+        "", MAN_BEGIN, manual.strip("\n") or MANUAL_STUB, MAN_END, "",
+    ])
+
+
+def _update_document(text: str, parsed: dict, meta: dict, generated: str) -> str:
+    """Replace the generated block and app-owned frontmatter fields only."""
+    start, end = parsed["generated_span"]
+    newline = "\r\n" if text[start:start + 2] == "\r\n" else "\n"
+    body = generated.replace("\n", newline)
+    text = text[:start] + newline + body + newline + text[end:]
+    fields = _meta_fields(meta)
+    span = parsed["front_span"]
+    if span is None:
+        return newline.join(["---", *fields.values(), "---", ""]) + text
+    start, end = span
+    kept = []
+    for line in text[start:end].splitlines(keepends=True):
+        key = line.partition(":")[0]
+        if key in fields:
+            if fields[key]:
+                kept.append(fields[key] + newline)
+                fields[key] = ""
+        else:
+            kept.append(line)
+    kept.extend(value + newline for value in fields.values() if value)
+    return text[:start] + "".join(kept) + text[end:]
+
+
+def read_draft(path: Path) -> tuple[str, str]:
+    """Return an optional input fingerprint and the Markdown body."""
+    text = path.read_text(encoding="utf-8")
+    header = _DRAFT_HEADER.match(text)
+    if header is None:
+        return "", text.strip()
+    return header.group(1), text[header.end():].strip()
 
 
 def missing_ids(text: str, note_ids: list[str]) -> list[str]:
@@ -114,10 +145,7 @@ def load_state(path: Path) -> dict:
 
 
 def save_state(path: Path, state: dict) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(".tmp")
-    tmp.write_text(json.dumps(state, ensure_ascii=False, indent=1) + "\n", encoding="utf-8")
-    os.replace(tmp, path)
+    store.atomic_write_text(path, json.dumps(state, ensure_ascii=False, indent=1) + "\n")
 
 
 def write_one(
@@ -138,15 +166,17 @@ def write_one(
     """
     md_path = Path(md_path)
     now = store.now_iso()
+    generated = generated.replace("\r\n", "\n").strip("\n")
+    if _MARKER.search(generated):
+        return {"action": "conflict", "reason": CONFLICT_UNTERMINATED,
+                "detail": "新正文含段落标记，不覆盖"}
     new_hash = sha256(generated)
+    meta = {**meta, "generated_at": now, "generated_hash": new_hash}
 
     if not md_path.exists():
-        text = compose({**meta, "generated_at": now, "generated_hash": new_hash}, generated, "")
         if not dry_run:
-            md_path.parent.mkdir(parents=True, exist_ok=True)
-            tmp = md_path.with_suffix(".tmp")
-            tmp.write_text(text, encoding="utf-8")
-            os.replace(tmp, md_path)
+            text = compose(meta, generated, "")
+            store.atomic_write_text(md_path, text)
             # manual_hash 用「写完之后解析出来的内容」算，不能用 MANUAL_STUB 直接算：
             # 落盘时首尾换行会被吃掉，算出来的 hash 和下一次解析的结果对不上，
             # 第二次跑就会误判成「人补过内容」。
@@ -158,9 +188,15 @@ def write_one(
             }
         return {"action": "would_create" if dry_run else "created", "reason": "新建"}
 
-    old_text = md_path.read_text(encoding="utf-8")
+    old_text = md_path.read_bytes().decode("utf-8")
     parsed = parse(old_text)
 
+    if parsed["generated"] is None:
+        return {
+            "action": "conflict",
+            "reason": CONFLICT_UNTERMINATED,
+            "detail": "段落标记缺失、重复或顺序错误，边界无法确定，不覆盖",
+        }
     if not parsed["has_generated"]:
         return {
             "action": "conflict",
@@ -206,13 +242,9 @@ def write_one(
             state["topics"][key]["md_path"] = str(md_path)
         return {"action": prefix + "unchanged", "reason": "内容一致，未写盘"}
 
-    text = compose(
-        {**meta, "generated_at": now, "generated_hash": new_hash}, generated, parsed["manual"]
-    )
     if not dry_run:
-        tmp = md_path.with_suffix(".tmp")
-        tmp.write_text(text, encoding="utf-8")
-        os.replace(tmp, md_path)
+        text = _update_document(old_text, parsed, meta, generated)
+        store.atomic_write_text(md_path, text)
         state["topics"][key] = {
             "md_path": str(md_path),
             "generated_hash": new_hash,
@@ -259,7 +291,6 @@ def build_all(
     dry_run: bool = True,
     only: str | None = None,
     allowed: set[str] | None = None,
-    log=None,
 ) -> dict:
     """遍历计划里的主题，把草稿组装进 vault。
 
@@ -290,7 +321,7 @@ def build_all(
         if not draft.exists():
             no_draft.append(key)
             continue
-        body = draft.read_text(encoding="utf-8").strip()
+        _, body = read_draft(draft)
         lost = missing_ids(body, note_ids)
         if lost:
             counts["missing_ids"] = counts.get("missing_ids", 0) + 1

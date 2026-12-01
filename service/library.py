@@ -1,8 +1,7 @@
 """源数据库：把 raw/ 下的素材投影成可查询的结构化表。
 
-定位是**镜像**，不是真相源：`meta.json` 与 `raw/` 下的文本、媒体仍是唯一来源，
-库可以随时整库重建，重建后与重建前逐字段一致。所以它不需要备份，也不会变成
-第二个不一致来源——这一点决定了这里的每条写入都可以无脑重跑。
+Raw files own note content and human review decisions. SQLite also retains
+automatic classification for unchanged notes without a human decision.
 
 FTS 用普通虚表（不用 external content）是有意的：external content 模式删除时
 必须回传原始字段值，一旦某行正文更新而 FTS 没同步，就留下「查得到旧文、查不到
@@ -20,9 +19,8 @@ from typing import Any, Iterator
 
 from . import store
 
-# 库只收这两种：ok 是真拿到了，partial 是正文在、附图或 OCR 缺一部分。
-# invalid 与占位页（已删除/私密）不入库，它们没有可查的价值。
-IMPORT_STATUS = store.DONE_STATUS
+# 库只收 ok 与 partial 两种：ok 是真拿到了，partial 是正文在、附图或 OCR 缺一部分。
+# invalid 与占位页（已删除/私密）没有可查的价值，不入库——判据是 store.DONE_STATUS。
 
 SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS notes (
@@ -203,10 +201,11 @@ def iter_records(raw_dir: Path) -> Iterator[dict]:
         if status == "ok" and missing:
             status = "partial"
 
+        nid = str(note_id).lower()
         targets = [t for t in (meta.get("migrate_targets") or []) if isinstance(t, str) and t.strip()]
 
         yield {
-            "note_id": str(note_id).lower(),
+            "note_id": nid,
             "title": meta.get("title") or "",
             "author": meta.get("author_nickname"),
             "note_type": meta.get("note_type"),
@@ -230,7 +229,7 @@ def iter_records(raw_dir: Path) -> Iterator[dict]:
             "review_status": meta.get("review_status"),
             "need_further_process": 0 if meta.get("need_further_process") is False else 1,
             "pipeline_version": meta.get("pipeline_version"),
-            "media_dir": f"raw/note_{note_id}",
+            "media_dir": f"raw/note_{nid}",
             "tags": [t for t in (meta.get("tags") or []) if isinstance(t, str) and t.strip()],
             "topics": [topic_key_of(t) for t in targets],
             "media": media_rows,
@@ -250,19 +249,17 @@ _COLS = (
 )
 
 
-def _unchanged(conn: sqlite3.Connection, rec: dict) -> bool:
+def _unchanged(conn: sqlite3.Connection, rec: dict, row: sqlite3.Row | None) -> bool:
     """比对库内现状与待写记录。全等才算没变——只看 content_hash 会漏掉
-    「媒体补齐了」「复核状态改了」「映射改了」这三种变化。"""
-    row = conn.execute(
-        "SELECT * FROM notes WHERE note_id = ?", (rec["note_id"],)
-    ).fetchone()
+    「媒体补齐了」「复核状态改了」「映射改了」这三种变化。
+
+    大文本也逐列比：上面的 SELECT * 已经把整行读进内存，跳过它们并不省 IO，
+    却会让重跑 OCR / 补评论之后库里的正文永远停在旧版——而 kb_build 是直读
+    库里的 raw_text / ocr_text 拼素材的，旧文本会一路流进汇总正文。
+    """
     if row is None:
         return False
     for col in _COLS:
-        if col in ("raw_text", "ocr_text", "comments_text"):
-            # 三列大文本跳过：靠 content_hash 与其余标量列的变化间接触发重写。
-            # content_hash 只覆盖 title+desc，单独改 OCR 不会触发，这是已知取舍。
-            continue
         if row[col] != rec[col]:
             return False
     got_media = [r[0] for r in conn.execute(
@@ -333,36 +330,51 @@ def import_notes(
 ) -> dict:
     """把 raw/ 导入库。返回计数，调用方负责打印。
 
-    rebuild=True 先清空所有表再全量导入。因为库是镜像，清空是安全的。
+    Rebuild replaces the imported rows in one transaction and retains eligible classifications.
     """
     conn = open_db(db_path)
     try:
         ensure_schema(conn)
+        conn.execute("BEGIN IMMEDIATE")
+        existing_classifications = {}
         if rebuild:
-            conn.executescript(
-                "DELETE FROM note_topics; DELETE FROM topics; DELETE FROM tags;"
-                "DELETE FROM media; DELETE FROM notes_fts; DELETE FROM notes;"
-            )
-            conn.commit()
+            existing_classifications = {
+                row["note_id"]: row for row in conn.execute(
+                    "SELECT note_id, content_hash, suggest_category, suggest_confidence, "
+                    "final_category, review_status FROM notes WHERE review_status = 'confirmed'"
+                )
+            }
+            for table in ("note_topics", "topics", "tags", "media", "notes_fts", "notes"):
+                conn.execute(f"DELETE FROM {table}")
 
         stats = {"scanned": 0, "imported": 0, "skipped": 0, "excluded": 0}
-        pending = 0
+        since_commit = 0
         for rec in iter_records(raw_dir):
             stats["scanned"] += 1
-            if rec["source_status"] not in IMPORT_STATUS:
+            if rec["source_status"] not in store.DONE_STATUS:
                 stats["excluded"] += 1
                 continue
-            pending += 1
-            if _unchanged(conn, rec):
+            row = existing_classifications.get(rec["note_id"]) if rebuild else conn.execute(
+                "SELECT * FROM notes WHERE note_id = ?", (rec["note_id"],)
+            ).fetchone()
+            # A human decision or a revised note supersedes the stored automatic result.
+            if (row is not None and rec["review_status"] == "pending" and not rec["final_category"]
+                    and row["review_status"] == "confirmed" and row["final_category"]
+                    and row["content_hash"] == rec["content_hash"]):
+                for key in ("suggest_category", "suggest_confidence", "final_category", "review_status"):
+                    rec[key] = row[key]
+            if not rebuild and _unchanged(conn, rec, row):
                 stats["skipped"] += 1
             else:
                 _upsert(conn, rec)
                 stats["imported"] += 1
-            if pending >= batch:
+            since_commit += 1
+            if not rebuild and since_commit >= batch:
                 conn.commit()
-                pending = 0
+                since_commit = 0
                 if log:
                     log(f"  已提交 {stats['scanned']} 条…")
+                conn.execute("BEGIN IMMEDIATE")
         conn.commit()
         stats["total"] = conn.execute("SELECT count(*) FROM notes").fetchone()[0]
         return stats

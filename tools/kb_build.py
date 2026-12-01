@@ -28,12 +28,13 @@ ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from service import library, selection, taxonomy  # noqa: E402
+from service import library, selection, summary, taxonomy  # noqa: E402
+from service.config import Config  # noqa: E402
 from service.selection import COLUMNS  # noqa: E402
 
-DATA = Path(os.environ.get("PIPE_DATA_DIR") or ROOT / "data").resolve()
-DB = DATA / "state" / "library.sqlite"
-OUT = DATA / "derived"
+config = Config()
+DB = config.library_db
+OUT = config.data_dir / "derived"
 SELECT_CSV = OUT / "selection.csv"
 TOPIC_MAP = OUT / "topic_map.json"
 PLAN = OUT / "plan.json"
@@ -383,10 +384,6 @@ def frontmatter(text: str) -> dict:
     return out
 
 
-GEN_BEGIN = "<!-- generated:begin -->"
-GEN_END = "<!-- generated:end -->"
-
-
 def summary_index(vault: Path) -> dict[tuple[str, str], Path]:
     """扫知识库里由本流水线生成的 md，按 frontmatter 的 topic 建索引。
 
@@ -415,12 +412,11 @@ def judge(text: str, need: set[str], is_summary: bool) -> tuple[str, str]:
     成品只看 generated 段：manual 段是人写的补充，内容再多也不能证明素材被汇总过。
     """
     if is_summary:
-        i, j = text.find(GEN_BEGIN), text.find(GEN_END)
-        body = text[i + len(GEN_BEGIN):j] if 0 <= i < j else ""
+        body = summary.parse(text)["generated"] or ""
     else:
         k = text.find("\n---", 4)
         body = text[k + 4:] if text.startswith("---") and k >= 0 else text
-    lost = need - set(re.findall(r"[0-9a-f]{24}", body))
+    lost = summary.missing_ids(body, sorted(need))
     if lost:
         return "partial", f"漏 {len(lost)} 条 note_id"
     prose = "\n".join(
@@ -469,7 +465,8 @@ def cmd_check(args) -> int:
 
         md = DRAFTS / cat / f"{slug(topic)}.md"
         if md.exists():
-            state, why = judge(md.read_text(encoding="utf-8"), need, is_summary=False)
+            _, body = summary.read_draft(md)
+            state, why = judge(body, need, is_summary=False)
             if state == "ok":
                 in_draft.append(key)
                 continue

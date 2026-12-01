@@ -18,8 +18,9 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
 from tests import tmpdir  # noqa: E402
-from service import classifier, compose, llm, pipeline, selection, term  # noqa: E402
+from service import classifier, compose, library, llm, pipeline, selection, term  # noqa: E402
 from tools import kb_build  # noqa: E402
+from tests.test_library import make_note  # noqa: E402
 
 IDS = ["a" * 24, "b" * 24]
 
@@ -76,16 +77,22 @@ class ComposeTest(unittest.TestCase):
         self.assertEqual(res["action"], "failed")
         self.assertIn("双链", res["reason"])
 
-    def test_existing_good_draft_skipped(self):
-        p = self.drafts / "cat" / "topic.md"
-        p.parent.mkdir(parents=True)
-        p.write_text(good_body(), encoding="utf-8")
-        res = compose.compose_topic(
-            [], "topic", IDS, self.cfg, p,
-            chat_fn=lambda s, u: self.fail("不应调用 LLM"),
-        )
-        self.assertEqual(res["action"], "skipped")
-        self.assertEqual(res["calls"], 0)
+    def test_draft_reuse_requires_the_same_prompt_and_material(self):
+        draft = self.drafts / "cat" / "topic.md"
+        draft.parent.mkdir(parents=True)
+        draft.write_text(good_body(), encoding="utf-8")
+        pack = self.packs / "cat__topic__01.md"
+
+        def build(chat_fn):
+            return compose.compose_topic([pack], "topic", IDS, self.cfg, draft, chat_fn=chat_fn)
+
+        self.assertEqual(build(lambda *_: good_body())["action"], "written")
+        self.assertEqual(build(lambda *_: self.fail("Cached draft called the LLM"))["action"], "skipped")
+        pack.write_text(pack.read_text(encoding="utf-8") + "\n修订后的 OCR", encoding="utf-8")
+        self.assertEqual(build(lambda *_: good_body() + "\n修订后的内容")["action"], "written")
+        self.assertIn("修订后的内容", draft.read_text(encoding="utf-8"))
+        with patch.object(compose, "SYSTEM_PROMPT", "Updated prompt"):
+            self.assertEqual(build(lambda *_: good_body())["action"], "written")
 
     def test_unconfigured_llm_errors_clearly(self):
         with self.assertRaises(llm.LLMError) as cm:
@@ -195,6 +202,33 @@ class AutoClassifyTest(unittest.TestCase):
         # 主题落 suggest_category，大类由查表得出
         self.assertEqual(set(rows), {("AI 学习与工程", "AI与大模型", "confirmed")})
 
+    def test_import_keeps_automatic_review_until_human_review(self):
+        raw = self.root / "raw"
+        db = self.root / "imported.sqlite"
+        meta_path = make_note(raw, IDS[0], review="pending") / "meta.json"
+        meta = json.loads(meta_path.read_text(encoding="utf-8"))
+        meta["human_final_category"] = ""
+        meta_path.write_text(json.dumps(meta), encoding="utf-8")
+        library.import_notes(raw, db)
+
+        stats = pipeline.auto_classify(
+            db, self.state, classifier.LLMConfig(),
+            chat_fn=lambda *_: json.dumps({"topic": "面经题库"}),
+        )
+        self.assertEqual(stats["classified"], 1)
+        self.assertEqual(library.import_notes(raw, db)["skipped"], 1)
+        library.import_notes(raw, db, rebuild=True)
+        with library.open_db(db) as conn:
+            row = conn.execute("SELECT review_status, final_category FROM notes").fetchone()
+            self.assertEqual(tuple(row), ("confirmed", "AI与大模型"))
+
+        meta.update(review_status="confirmed", human_final_category="求职与职场")
+        meta_path.write_text(json.dumps(meta), encoding="utf-8")
+        library.import_notes(raw, db)
+        with library.open_db(db) as conn:
+            row = conn.execute("SELECT review_status, final_category FROM notes").fetchone()
+            self.assertEqual(tuple(row), ("confirmed", "求职与职场"))
+
     def test_unknown_category_counts_as_failed_and_does_not_write(self):
         cfg = classifier.LLMConfig(base_url="http://x", api_key="k", model="m", mode="api")
         res = pipeline.auto_classify(
@@ -287,6 +321,18 @@ class PipelineOutputTest(unittest.TestCase):
         self.assertIn("预演完成：4/6 步", out)
         self.assertIn("进行中", out)
         self.assertIn("✓", out)
+
+    def test_failed_drafts_bubble_up_without_writing_the_vault(self):
+        report, buf = self._report()
+        with patch.object(pipeline.compose, "build_drafts", return_value={
+            "counts": {"written": 1, "failed": 1},
+            "failures": [("A/B", "需要 LLM 但没有配置")],
+        }), patch.object(pipeline, "_run_cmd") as cmd:
+            with self.assertRaisesRegex(pipeline.PipelineError, "失败 1 篇"):
+                pipeline.run_all(self._vault(), from_step=4, reporter=report)
+        cmd.assert_not_called()
+        self.assertIn("需要 LLM 但没有配置", buf.getvalue())
+        self.assertNotIn("全部完成", buf.getvalue())
 
     def test_skip_reports_reason(self):
         from unittest.mock import Mock

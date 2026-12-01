@@ -23,7 +23,8 @@ MAX_BATCH_ITEMS = 300
 class Config:
     def __init__(self, data_dir: Path | None = None):
         env = os.environ.get("PIPE_DATA_DIR")
-        self.data_dir = Path(data_dir or env or Path.cwd() / "data").resolve()
+        project_root = Path(__file__).resolve().parents[1]
+        self.data_dir = Path(data_dir).resolve() if data_dir else (project_root / (env or "data")).resolve()
         # 只有无参 Config（生产进程）才托管全局 tempdir。显式传了目录的调用方
         # 自己负责——否则每 new 一个 Config 就把 tempfile.tempdir 改到自己的
         # data/tmp，测试的 mkdtemp 层层嵌套，路径涨到千字符后 sqlite 报

@@ -13,13 +13,12 @@
 from __future__ import annotations
 
 import json
-import os
 import re
 from pathlib import Path
 
-from . import classifier, llm
+from . import classifier, llm, store
 from .llm import LLMError as ComposeError  # 历史名称，外部代码与测试按它捕获
-from .summary import missing_ids, slug, topics_of
+from .summary import DRAFT_INPUT, missing_ids, read_draft, sha256, slug, topics_of
 
 SYSTEM_PROMPT = """你在给一个人的小红书收藏做主题汇总。素材是多条笔记，正文里可能有 OCR 识别出的图片文字。
 
@@ -52,8 +51,7 @@ def _clean(text: str) -> str:
     return text.strip()
 
 
-def topic_payload(packs: list[Path], topic: str, note_ids: list[str],
-                  retry_missing: list[str] | None = None) -> str:
+def topic_payload(packs: list[Path], topic: str, note_ids: list[str]) -> str:
     """把主题的所有分片拼成一次调用的 user 输入。
 
     分片之间明确标出序号，让模型知道这是同一主题的连续素材，不是各写各的。
@@ -62,11 +60,6 @@ def topic_payload(packs: list[Path], topic: str, note_ids: list[str],
     for i, p in enumerate(packs, 1):
         text = p.read_text(encoding="utf-8") if p.exists() else ""
         parts.append(f"===== 素材分片 {i}/{len(packs)} =====\n{text}")
-    if retry_missing:
-        parts.append(
-            "上一次输出的来源索引漏了这些 note_id：" + " ".join(retry_missing)
-            + "\n这次必须把它们原样写进来源索引，一个都不能少。"
-        )
     return "\n\n".join(parts)
 
 
@@ -84,28 +77,32 @@ def compose_topic(
     action: skipped / written / failed。失败时不写盘，已有草稿也不动。
     """
     say = log or (lambda *a: None)
-    calls = 0
+    payload = topic_payload(packs, topic, note_ids)
+    fingerprint = sha256(json.dumps([SYSTEM_PROMPT, payload, note_ids], ensure_ascii=False))
 
     if draft_path.exists():
-        body = draft_path.read_text(encoding="utf-8").strip()
-        lost = missing_ids(body, note_ids)
-        if not lost and "[[" not in body:
-            return {"action": "skipped", "reason": "草稿已存在且对账通过", "retries": 0, "calls": 0}
+        saved_fingerprint, body = read_draft(draft_path)
+        if saved_fingerprint == fingerprint and not missing_ids(body, note_ids) and "[[" not in body:
+            return {"action": "skipped", "reason": "草稿输入未变且对账通过", "retries": 0, "calls": 0}
 
     send = chat_fn or (lambda sys_, user_: llm.chat(cfg, sys_, user_))
-    text, retries = "", 0
-    for attempt in range(2):
-        calls += 1
-        retry = missing_ids(text, note_ids) if text else []
-        text = _clean(send(SYSTEM_PROMPT, topic_payload(packs, topic, note_ids, retry)))
+    lost = []
+    retries = 0
+    for calls in (1, 2):
+        retry_payload = payload
+        if lost:
+            retry_payload += (
+                "\n\n上一次输出的来源索引漏了这些 note_id：" + " ".join(lost)
+                + "\n这次必须把它们原样写进来源索引，一个都不能少。"
+            )
+        text = _clean(send(SYSTEM_PROMPT, retry_payload))
         lost = missing_ids(text, note_ids)
         if not lost and "[[" not in text:
             break
-        retries = attempt + 1
-        if attempt == 0:
+        retries = calls
+        if calls == 1:
             say(f"对账不过（漏 {len(lost)} 条 id／双链），重试一次")
 
-    lost = missing_ids(text, note_ids)
     if lost:
         return {
             "action": "failed",
@@ -116,10 +113,7 @@ def compose_topic(
     if "[[" in text:
         return {"action": "failed", "reason": "正文含 [[ ]] 双链", "retries": retries, "calls": calls}
 
-    draft_path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = draft_path.with_suffix(".md.tmp")
-    tmp.write_text(text + "\n", encoding="utf-8")
-    os.replace(tmp, draft_path)
+    store.atomic_write_text(draft_path, DRAFT_INPUT.format(fingerprint) + "\n" + text + "\n")
     return {"action": "written", "reason": f"{len(text)} 字符", "retries": retries,
             "calls": calls}
 

@@ -68,7 +68,7 @@ def auto_classify(
 
     主题在采集期就定过了（worker 存进 suggest_category），这里绝大多数条目只需查表；
     只有采集时没配 LLM、或模型没挑出来的条目，才补一次调用。
-    返回 {classified, skipped, failed}。
+    Returns classified, failed, and lookup counts.
     """
     say = log or (lambda *a: None)
     if not db_path.exists():
@@ -84,8 +84,9 @@ def auto_classify(
     finally:
         conn.close()
 
-    missing = [r for r in rows if not taxonomy.category_of(r[4] or "", state_dir)]
-    if missing and not cfg.configured and chat_fn is None:
+    if chat_fn is None and not cfg.configured and any(
+        not taxonomy.category_of(row[4] or "", state_dir) for row in rows
+    ):
         hint = ("chatgpt 模式还没登录，先跑 python3 -m service llm login"
                 if cfg.mode == "chatgpt" else
                 "设置 PIPE_LLM_BASE_URL / PIPE_LLM_API_KEY")
@@ -97,49 +98,49 @@ def auto_classify(
     system = classifier.system_prompt(state_dir)
     send = chat_fn or (lambda s, u: llm.chat(cfg, s, u, max_tokens=60, timeout=60))
 
-    out = {"classified": 0, "skipped": 0, "failed": 0, "lookup": 0}
+    out = {"classified": 0, "failed": 0, "lookup": 0}
     updates: list[tuple[str, str, str, str]] = []
+    failure = None
     for nid, title, raw, ocr, sug, sug_conf in rows:
         topic = (sug or "").strip()
         conf = (sug_conf or "medium").strip().lower()
         if conf not in ("high", "medium", "low"):
             conf = "medium"
-        if taxonomy.category_of(topic, state_dir):
+        cat = taxonomy.category_of(topic, state_dir)
+        if cat:
             out["lookup"] += 1
         else:
-            payload = (f"标题：{title or '（无）'}\n正文：\n{(raw or '')[:2000]}"
-                       f"\n图片文字：\n{(ocr or '')[:1000]}")
+            payload = classifier.build_input(title, raw or "", [], ocr or "", "")
             try:
-                obj = classifier._extract_json(send(system, payload))
-            except (llm.LLMError, ValueError, TypeError):
-                obj = {}
-            cand = obj.get("topic") or obj.get("category")
-            topic = cand.strip() if isinstance(cand, str) else ""
-            c = obj.get("confidence")
-            conf = c.strip().lower() if isinstance(c, str) else "low"
-            if conf not in ("high", "medium", "low"):
-                conf = "low"
+                topic, conf = classifier.parse_suggestion(send(system, payload), state_dir)
+            except llm.LLMError as exc:
+                failure = exc
+                break
+            cat = taxonomy.category_of(topic, state_dir)
 
-        cat = taxonomy.category_of(topic, state_dir)
         if not cat:
             out["failed"] += 1
             continue
         updates.append((topic, conf, cat, nid))
-        out["classified"] += 1
 
     if updates:
         conn = sqlite3.connect(db_path)
         try:
-            conn.executemany(
+            cursor = conn.executemany(
                 "UPDATE notes SET suggest_category = ?, suggest_confidence = ?, "
-                "final_category = ?, review_status = 'confirmed' WHERE note_id = ?",
+                "final_category = ?, review_status = 'confirmed' WHERE note_id = ? "
+                "AND review_status = 'pending' AND (final_category IS NULL OR final_category = '')",
                 updates,
             )
             conn.commit()
+            out["classified"] = cursor.rowcount
         finally:
             conn.close()
     say(f"分类 {out['classified']} 条（{out['lookup']} 条来自采集期主题），"
         f"未识别 {out['failed']} 条")
+    if failure is not None:
+        raise PipelineError(f"自动分类中断，已保存 {out['classified']} 条；"
+                            f"{failure}。处理后重跑 --from 2") from None
     return out
 
 
@@ -187,6 +188,9 @@ def run_all(
     run(1, import_step)
 
     def classify_step(state):
+        if dry_run:
+            state.set("预演，跳过自动分类")
+            return
         pending = _count_pending(cfg.library_db)
         if pending == 0:
             state.set("无 pending，无需分类")
@@ -228,10 +232,16 @@ def run_all(
         )
         stats["compose"] = res["counts"]
         written = res["counts"].get("written", 0)
-        state.set(f"写成 {written} 篇" + (f"，失败 {len(res['failures'])} 篇" if res["failures"] else ""))
-        if res["failures"]:
+        skipped = res["counts"].get("skipped", 0)
+        failed = len(res["failures"])
+        state.set(f"写成 {written} 篇，跳过 {skipped} 篇，失败 {failed} 篇")
+        if failed:
             for key, why in res["failures"]:
                 report.warn(f"{key}：{why}")
+            raise PipelineError(
+                f"写成 {written} 篇，跳过 {skipped} 篇，失败 {failed} 篇。"
+                "已保留成功草稿，处理后重跑 --from 4 继续写入知识库"
+            )
 
     run(4, compose_step)
 

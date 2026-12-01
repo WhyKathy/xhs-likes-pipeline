@@ -92,7 +92,7 @@ def cmd_serve(args) -> int:
     save_port(cfg, port)
     serve_in_thread(httpd)
 
-    worker = WorkerThread(pipe, poll_interval=args.poll, log=_log)
+    worker = WorkerThread(pipe, poll_interval=args.poll, log=_log, browser=fetcher)
     worker.start()
 
     _banner(cfg, port)
@@ -115,8 +115,6 @@ def cmd_serve(args) -> int:
         httpd.shutdown()
         worker.stop()
         worker.join(timeout=5)
-        if fetcher is not None:
-            fetcher.close()
         print(f"[shutdown] 本次处理 {worker.processed} 条；队列残留 {queue.stats()}", flush=True)
     return 0
 
@@ -202,7 +200,7 @@ def cmd_doctor(args) -> int:
     llm = classifier.load_config(cfg.state_dir)
     if llm.mode == "chatgpt":
         st = siwc.status(cfg.state_dir)
-        state = "已登录" if st["logged_in"] else "未登录，跑 python3 -m service llm login"
+        state = _llm_auth_label(st)
         print(f"LLM         chatgpt 模式｜{state}｜模型 {llm.model or '未指定'}")
     else:
         print(f"LLM         {llm.model if llm.configured else '未配置（分类建议将为空）'}")
@@ -620,13 +618,19 @@ def cmd_llm_models(args) -> int:
     return 0
 
 
+def _llm_auth_label(st: dict) -> str:
+    if st["needs_refresh"]:
+        return "已保存授权，下次请求自动续期"
+    return "已登录" if st["logged_in"] else "尚无可用授权"
+
+
 def cmd_llm_status(args) -> int:
     cfg = Config().ensure()
     llm = classifier.load_config(cfg.state_dir)
     st = siwc.status(cfg.state_dir)
     print(f"模式        {llm.mode}")
-    print(f"登录        {'已登录' if st['logged_in'] else '未登录'}")
-    print(f"套餐额度    {'可用' if st['plan_allowed'] else '未授权'}")
+    print(f"登录        {_llm_auth_label(st)}")
+    print(f"套餐授权    {'已授予' if st['plan_allowed'] else '未授权'}")
     print(f"模型        {llm.model or '未指定'}")
     print(f"凭据        {st['path']}")
     return 0
@@ -836,7 +840,7 @@ def main(argv: list[str] | None = None) -> int:
     rn = sub.add_parser("run", help="一条命令跑完：入库→分类→分包→写稿→组装")
     rn.add_argument("--vault", help="知识库根目录，也可用环境变量 XHS_VAULT")
     rn.add_argument("--all", action="store_true", help="勾选全部大类，省掉人工勾选")
-    rn.add_argument("--dry-run", action="store_true", help="只跑到分包，不调 LLM、不写盘")
+    rn.add_argument("--dry-run", action="store_true", help="更新入库和分包，跳过模型调用及 Obsidian 写入")
     rn.add_argument("--from", dest="from_step", type=int, default=0, metavar="步号",
                     help="从第几步续跑（0–5），前面跳过")
     rn.add_argument("--rebuild", action="store_true", help="第 1 步整库重建（默认增量）")

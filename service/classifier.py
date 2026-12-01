@@ -100,9 +100,12 @@ def build_input(title: str, desc: str, tags: list[str], ocr_text: str, note_type
 
 def _extract_json(text: str) -> dict:
     """从模型输出里抓 JSON。不假设模型严格听话。"""
-    text = (text or "").strip()
+    if not isinstance(text, str):
+        return {}
+    text = text.strip()
     try:
-        return json.loads(text)
+        obj = json.loads(text)
+        return obj if isinstance(obj, dict) else {}
     except json.JSONDecodeError:
         pass
     m = re.search(r"\{.*\}", text, re.S)
@@ -112,6 +115,18 @@ def _extract_json(text: str) -> dict:
         return json.loads(m.group(0))
     except json.JSONDecodeError:
         return {}
+
+
+def parse_suggestion(text: str, state_dir: Path | None) -> tuple[str, str]:
+    """Map a model response to a vocabulary topic and confidence."""
+    obj = _extract_json(text)
+    topic = obj.get("topic") or obj.get("category")
+    confidence = obj.get("confidence")
+    topic = topic.strip() if isinstance(topic, str) else ""
+    confidence = confidence.strip().lower() if isinstance(confidence, str) else "low"
+    if not taxonomy.category_of(topic, state_dir):
+        return "", "low"
+    return topic, confidence if confidence in ("high", "medium", "low") else "low"
 
 
 def suggest(cfg: LLMConfig, payload: str, timeout: float = 45.0) -> tuple[str, str, str]:
@@ -135,20 +150,5 @@ def suggest(cfg: LLMConfig, payload: str, timeout: float = 45.0) -> tuple[str, s
     except llm.LLMError as e:
         return "", "low", f"{cfg.model}:{e}"
 
-    obj = _extract_json(content)
-    topic = obj.get("topic") or obj.get("category")  # 后者兼容旧格式的返回
-    conf = obj.get("confidence")
-
-    topic = topic.strip() if isinstance(topic, str) else ""
-    conf = (conf or "").strip().lower() if isinstance(conf, str) else ""
-
-    # 只有词表里的词才算数。自造词、"其他"、"未分类" 一律当没选出来。
-    if not taxonomy.category_of(topic, cfg.state_dir):
-        topic = ""
-
-    if conf not in ("high", "medium", "low"):
-        conf = "low"
-    if not topic:
-        conf = "low"  # 无主题不可能有高置信，强制对齐
-
-    return topic, conf, cfg.model
+    topic, confidence = parse_suggestion(content, cfg.state_dir)
+    return topic, confidence, cfg.model

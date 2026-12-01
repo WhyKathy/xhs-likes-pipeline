@@ -7,7 +7,9 @@
 from __future__ import annotations
 
 import sys
+import threading
 import unittest
+from contextlib import contextmanager
 from pathlib import Path
 from unittest import mock
 
@@ -15,9 +17,70 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from tests import tmpdir  # noqa: E402
 from service import detail, downloader, ocr, pacing, store  # noqa: E402
+from service.browser import BrowserFetch, _profile_lock  # noqa: E402
 from service.config import Config  # noqa: E402
 from service.queue import Queue  # noqa: E402
-from service.worker import Pipeline, session_stop_notice, token_of  # noqa: E402
+from service.worker import Pipeline, WorkerThread, session_stop_notice, token_of  # noqa: E402
+
+class WorkerShutdownTest(unittest.TestCase):
+    def test_worker_can_be_joined(self):
+        pipeline = mock.Mock()
+        pipeline.queue.reclaim_stale.return_value = 0
+        started = threading.Event()
+        pipeline.run_once.side_effect = started.set
+        worker = WorkerThread(pipeline, poll_interval=0.1, log=lambda _: None)
+        worker.start()
+        try:
+            self.assertTrue(started.wait(2))
+        finally:
+            worker.stop()
+            worker.join(2)
+        self.assertFalse(worker.is_alive())
+
+    def test_busy_profile_leaves_jobs_queued_until_capture_closes(self):
+        cfg = Config(Path(tmpdir())).ensure()
+        q = Queue(cfg.queue_db)
+        nid = "a" * 24
+        q.enqueue(nid, f"https://www.xiaohongshu.com/explore/{nid}?xsec_token=T")
+        fetcher = BrowserFetch(cfg.data_dir / "browser-profile", lambda _: None)
+        pipe = Pipeline(cfg, q, enable_llm=False, enable_ocr=False)
+        blocked = threading.Event()
+        closed = threading.Event()
+        closing_threads = []
+        session = fetcher.session
+
+        @contextmanager
+        def observe_session():
+            with session() as available:
+                if not available:
+                    blocked.set()
+                yield available
+
+        def close():
+            closing_threads.append(threading.current_thread().name)
+            closed.set()
+
+        worker = WorkerThread(pipe, poll_interval=0.01, log=lambda _: None, browser=fetcher)
+        with mock.patch.object(fetcher, "session", observe_session), \
+                mock.patch.object(fetcher, "close", side_effect=close), \
+                mock.patch.object(pipe, "process", return_value={"status": "ok"}):
+            try:
+                with _profile_lock(fetcher.profile_dir) as available:
+                    self.assertTrue(available)
+                    worker.start()
+                    self.assertTrue(blocked.wait(2))
+                    self.assertEqual(q.get(nid)["status"], "queued")
+                self.assertTrue(closed.wait(2))
+                self.assertEqual(q.get(nid)["status"], "done")
+            finally:
+                if worker.ident is not None:
+                    worker.stop()
+                    worker.join(2)
+        self.assertTrue(closing_threads)
+        self.assertEqual(set(closing_threads), {worker.name})
+        with _profile_lock(fetcher.profile_dir) as available:
+            self.assertTrue(available)
+
 
 FIX = Path(__file__).parent / "fixtures"
 IMG_ID = "65f0a1c2d3e4f5a6b7c8d9e0"

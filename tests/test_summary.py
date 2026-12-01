@@ -25,7 +25,7 @@ class ParseComposeTest(unittest.TestCase):
         self.assertIn("topic: A/B", p["front"])
         self.assertEqual(p["generated"], "正文")
         self.assertEqual(p["manual"], "我的批注")
-        self.assertTrue(p["has_generated"] and p["has_manual"])
+        self.assertTrue(p["has_generated"])
 
     def test_parse_plain_doc(self):
         p = summary.parse("# 我手写的一篇\n\n没有标记。")
@@ -105,24 +105,53 @@ class WriteOneTest(unittest.TestCase):
         self.assertEqual(r["reason"], summary.CONFLICT_MANUAL_DOC)
         self.assertEqual(self.md.read_text(encoding="utf-8"), "# 完全手写的文档\n")
 
+    def test_invalid_marker_conflicts_leave_original_bytes(self):
+        summary.write_one(self.md, "正文", {"topic": "A/B"}, self.st, "A/B", dry_run=False)
+        original = self.md.read_text(encoding="utf-8").replace(
+            summary.MANUAL_STUB, "我的手写内容"
+        )
+        cases = {
+            "missing begin": original.replace(summary.MAN_BEGIN, ""),
+            "missing end": original.replace(summary.MAN_END, ""),
+            "duplicate": original.replace(summary.MAN_END, f"{summary.MAN_END}\n{summary.MAN_END}"),
+            "out of order": original.replace(summary.MAN_BEGIN, summary.MAN_END, 1)
+                                  .replace("我的手写内容\n" + summary.MAN_END,
+                                           "我的手写内容\n" + summary.MAN_BEGIN),
+        }
+        for case, broken in cases.items():
+            with self.subTest(case=case):
+                data = broken.encode("utf-8")
+                self.md.write_bytes(data)
+                result = summary.write_one(
+                    self.md, "新正文", {"topic": "A/B"}, self.st, "A/B", dry_run=False,
+                )
+                self.assertEqual(result["action"], "conflict")
+                self.assertEqual(result["reason"], summary.CONFLICT_UNTERMINATED)
+                self.assertEqual(self.md.read_bytes(), data)
+
     def test_dry_run_writes_nothing(self):
         r = summary.write_one(self.md, "正文", {"topic": "A/B"}, self.st, "A/B", dry_run=True)
         self.assertEqual(r["action"], "would_create")
         self.assertFalse(self.md.exists())
 
-    def test_generated_change_replaces_only_that_section(self):
+    def test_generated_change_preserves_crlf_manual_and_custom_metadata(self):
         summary.write_one(self.md, "旧正文", {"topic": "A/B"}, self.st, "A/B", dry_run=False)
-        self.md.write_text(
-            self.md.read_text(encoding="utf-8").replace("我的补充", "我的补充\n\n保留我这句"),
-            encoding="utf-8",
+        original = (self.md.read_text(encoding="utf-8")
+                    .replace("topic: A/B", "aliases: [手写别名]\ntopic: A/B")
+                    .replace("我的补充", "我的补充\n\n保留我这句  ") + "\n手写尾注\n")
+        original = original.replace("\n", "\r\n").encode("utf-8")
+        self.md.write_bytes(original)
+        result = summary.write_one(
+            self.md, "新正文\n第二行", {"topic": "A/B", "notes": 2},
+            self.st, "A/B", dry_run=False,
         )
-        summary.write_one(self.md, "旧正文", {"topic": "A/B"}, self.st, "A/B", dry_run=False)
-        r = summary.write_one(self.md, "新正文", {"topic": "A/B"}, self.st, "A/B", dry_run=False)
-        self.assertEqual(r["action"], "updated")
-        text = self.md.read_text(encoding="utf-8")
-        self.assertIn("新正文", text)
-        self.assertNotIn("旧正文", text)
-        self.assertIn("保留我这句", text)
+        self.assertEqual(result["action"], "updated")
+        after = self.md.read_bytes()
+        marker = summary.GEN_END.encode("utf-8")
+        self.assertEqual(after.split(marker, 1)[1], original.split(marker, 1)[1])
+        self.assertIn("新正文\r\n第二行".encode("utf-8"), after)
+        self.assertIn("aliases: [手写别名]\r\n".encode("utf-8"), after)
+        self.assertIn(b"notes: 2\r\n", after)
 
 
 class VaultGuardTest(unittest.TestCase):
@@ -179,10 +208,12 @@ class BuildAllTest(unittest.TestCase):
         self.assertFalse((self.vault / "AI与大模型" / "面经题库.md").exists())
 
     def test_apply_writes(self):
-        self._draft(f"正文 {' '.join(self.ids)}")
+        fingerprint = summary.DRAFT_INPUT.format(summary.sha256("fixture"))
+        self._draft(f"{fingerprint}\n正文 {' '.join(self.ids)}")
         summary.build_all(self.plan, self.drafts, self.vault, self.state_path, dry_run=False)
         md = self.vault / "AI与大模型" / "面经题库.md"
         self.assertTrue(md.exists())
+        self.assertNotIn(fingerprint, md.read_text(encoding="utf-8"))
         self.assertTrue(self.state_path.exists())
 
     def test_missing_ids_blocks_write(self):

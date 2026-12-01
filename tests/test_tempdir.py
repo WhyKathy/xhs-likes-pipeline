@@ -34,6 +34,13 @@ class TestTempdirLanding(unittest.TestCase):
             p = Path(tmpdir())
         self.assertEqual(p.parent, ROOT / ".test-tmp")
 
+    def test_default_data_dir_stays_with_the_project(self):
+        captured = str(Path(tmpdir()))
+        with mock.patch.dict(os.environ, {"PIPE_DATA_DIR": ""}), \
+                mock.patch("service.config.Path.cwd", return_value=Path(captured)):
+            self.assertEqual(Config().data_dir, ROOT / "data")
+
+
     def test_explicit_config_does_not_hijack_global_tempdir(self):
         # 测试里显式传 data_dir 的 Config 不得改全局 tempdir——这是嵌套
         # tmpA/tmp/tmpB 的根源。职责边界：生产进程才由 Config 托管。

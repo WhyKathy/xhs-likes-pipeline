@@ -8,14 +8,18 @@ from __future__ import annotations
 
 import threading
 import time
+from contextlib import ExitStack
 from pathlib import Path
-from typing import Callable
+from typing import TYPE_CHECKING, Callable
 from urllib.parse import parse_qs, urlparse
 
 from . import __version__, classifier, detail, downloader, ocr, pacing, store
 from .detail import SiteRestricted
 from .config import Config
 from .queue import Queue
+
+if TYPE_CHECKING:
+    from .browser import BrowserFetch
 
 
 def session_stop_notice(
@@ -408,16 +412,20 @@ class Pipeline:
 
 
 class WorkerThread(threading.Thread):
-    def __init__(self, pipeline: Pipeline, poll_interval: float = 1.0, log=print):
+    def __init__(
+        self, pipeline: Pipeline, poll_interval: float = 1.0, log=print, *,
+        browser: BrowserFetch | None = None,
+    ):
         super().__init__(name="xhs-worker", daemon=True)
         self.pipeline = pipeline
+        self.browser = browser
         self.poll_interval = poll_interval
-        self._stop = threading.Event()
+        self._stop_event = threading.Event()
         self._log = log
         self.processed = 0
 
     def stop(self) -> None:
-        self._stop.set()
+        self._stop_event.set()
 
     def run(self) -> None:
         self._log("[worker] 启动，串行消费队列")
@@ -428,32 +436,46 @@ class WorkerThread(threading.Thread):
         except Exception as e:
             # 回收失败不该挡住整个消费者；残留仍可手工 revive/requeue。
             self._log(f"[worker] 回收 processing 残留失败: {e!r}")
-        while not self._stop.is_set():
-            try:
-                did = self.pipeline.run_once()
-            except SiteRestricted as e:
-                # 风控不是普通异常：继续跑只会把登录态标记得更重。
-                # 停机而不是空转，把决定权交回给人（冷却后再启动）。
-                self._log(f"[worker] 风控中断，已停止消费: {e}")
-                self._stop.set()
-                return
-            except Exception as e:
-                self._log(f"[worker] 循环异常: {e!r}")
-                did = False
-            if did:
-                self.processed += 1
-                budget = pacing.session_budget_minutes()
-                elapsed = pacing.elapsed_minutes()
-                if budget and elapsed >= budget:
-                    notice = session_stop_notice(
-                        self.processed,
-                        self.pipeline.queue.stats(),
-                        elapsed,
-                        budget,
-                    )
-                    self._log("[worker] 会话到点，停止消费。\n" + notice)
-                    self._stop.set()
+        browser_ready = False
+        with ExitStack() as session:
+            while not self._stop_event.is_set():
+                if self.browser is not None and not browser_ready:
+                    try:
+                        browser_ready = session.enter_context(self.browser.session())
+                    except OSError as exc:
+                        self._log(f"[worker] 无法锁定 Chrome 配置目录，停止消费：{exc}")
+                        return
+                    if not browser_ready:
+                        session.close()
+                        self._stop_event.wait(self.poll_interval)
+                        continue
+                try:
+                    did = self.pipeline.run_once()
+                except SiteRestricted as e:
+                    # 风控不是普通异常：继续跑只会把登录态标记得更重。
+                    # 停机而不是空转，把决定权交回给人（冷却后再启动）。
+                    self._log(f"[worker] 风控中断，已停止消费: {e}")
+                    self._stop_event.set()
                     return
-                continue
-            self._stop.wait(self.poll_interval)
+                except Exception as e:
+                    self._log(f"[worker] 循环异常: {e!r}")
+                    did = False
+                if did:
+                    self.processed += 1
+                    budget = pacing.session_budget_minutes()
+                    elapsed = pacing.elapsed_minutes()
+                    if budget and elapsed >= budget:
+                        notice = session_stop_notice(
+                            self.processed,
+                            self.pipeline.queue.stats(),
+                            elapsed,
+                            budget,
+                        )
+                        self._log("[worker] 会话到点，停止消费。\n" + notice)
+                        self._stop_event.set()
+                        return
+                    continue
+                session.close()
+                browser_ready = False
+                self._stop_event.wait(self.poll_interval)
         self._log("[worker] 停止")

@@ -9,12 +9,14 @@
 
 from __future__ import annotations
 
+import errno
 import gzip
 import hashlib
 import json
 import os
 import re
 import tempfile
+from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -116,6 +118,34 @@ def images_dir(root: Path, note_id: str) -> Path:
     return note_dir(root, note_id) / "images"
 
 
+@contextmanager
+def file_lock(path: Path, *, blocking: bool = True):
+    """Lock a stable on-disk path across processes. Keep the file after unlocking."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with os.fdopen(os.open(path, os.O_CREAT | os.O_RDWR, 0o600), "r+b") as lock:
+        try:
+            if os.name == "nt":
+                import msvcrt
+
+                mode = msvcrt.LK_LOCK if blocking else msvcrt.LK_NBLCK
+                msvcrt.locking(lock.fileno(), mode, 1)
+            else:
+                import fcntl
+
+                mode = fcntl.LOCK_EX if blocking else fcntl.LOCK_EX | fcntl.LOCK_NB
+                fcntl.flock(lock.fileno(), mode)
+        except OSError as exc:
+            if blocking or exc.errno not in (errno.EACCES, errno.EAGAIN):
+                raise
+            yield False
+            return
+        try:
+            yield True
+        finally:
+            if os.name == "nt":
+                msvcrt.locking(lock.fileno(), msvcrt.LK_UNLCK, 1)
+
+
 def _atomic_write(path: Path, data: str | bytes) -> None:
     """先写同目录临时文件再 os.replace。
 
@@ -128,7 +158,7 @@ def _atomic_write(path: Path, data: str | bytes) -> None:
     try:
         binary = isinstance(data, bytes)
         mode = "wb" if binary else "w"
-        extra = {} if binary else {"newline": "\n"}
+        extra = {} if binary else {"encoding": "utf-8", "newline": "\n"}
         with os.fdopen(fd, mode, **extra) as f:
             f.write(data)
             f.flush()
