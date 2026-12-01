@@ -1,13 +1,4 @@
-"""终端里的步骤提示：让用户一眼看到「跑到哪一步了」。
-
-零第三方依赖，只用 ANSI 转义；不依赖 Rich/tqdm。
-
-取值来自通行的 CLI 习惯（npm/apt/pip 的步骤式提示）：
-- 语义符号 + 文字，两样都在：去掉颜色仍可读，不靠颜色单独传达状态；
-- 每一步有开始、结束、耗时；跳过和失败单独标；
-- TTY 才上色；NO_COLOR、TERM=dumb、管道/重定向一律退回纯文本；
-- 非 UTF-8 终端用 ASCII 符号替代 ✓/✗，避免乱码。
-"""
+"""Render workflow progress in the terminal."""
 
 from __future__ import annotations
 
@@ -44,7 +35,7 @@ def _stream_utf8(stream: TextIO) -> bool:
 
 
 class Reporter:
-    """把步骤事件写成终端文字。所有输出只走这里，业务代码不拼 ANSI。"""
+    """Render plain or colored progress messages."""
 
     def __init__(
         self,
@@ -57,9 +48,9 @@ class Reporter:
         tty = bool(getattr(self.stream, "isatty", lambda: False)())
         if color is None:
             color = tty and "NO_COLOR" not in os.environ and os.environ.get("TERM") != "dumb"
-            # FORCE_COLOR=0 是明确关闭，不能当"非空即真"
+            # An explicit zero disables color.
             if os.environ.get("FORCE_COLOR", "").strip() not in ("", "0"):
-                color = True  # 仅自动判断时生效，显式传 color=False 永远优先
+                color = True  # Only apply environment defaults when the caller did not set color.
         if unicode is None:
             unicode = _stream_utf8(self.stream) and os.environ.get("TERM") != "dumb"
         self.color = bool(color)
@@ -67,14 +58,13 @@ class Reporter:
 
     @classmethod
     def from_log(cls, log: Callable[[str], None] | None) -> Reporter:
-        """把旧式 log 回调包成 Reporter；回调不是终端，一律纯文本。"""
+        """Adapt an existing log callback to the reporter interface."""
         if isinstance(log, Reporter):
             return log
         if log is None:
             return cls()
         return _CallbackReporter(log)
 
-    # ------------------------------------------------------------ 内部
     def _paint(self, text: str, code: str) -> str:
         return f"{code}{text}{RESET}" if self.color and code else text
 
@@ -91,7 +81,6 @@ class Reporter:
     def _notice(self, sym: str, color: str, text: str) -> None:
         self._write(f"  {self._sym(sym, color)} {self._paint(text, color)}")
 
-    # ------------------------------------------------------------ 对外
     def header(self, title: str, subtitle: str = "") -> None:
         self._write("")
         self._write("  " + self._paint(title, BOLD))
@@ -103,7 +92,7 @@ class Reporter:
         self._write(f"  {self._sym('info', CYAN)} {text}")
 
     def detail(self, text: str) -> None:
-        """子命令/内部函数塞进来的原始日志，统一缩进，保留它的换行。"""
+        """Indent messages from workflow steps while preserving line breaks."""
         for line in str(text).splitlines() or [""]:
             self._write("    " + self._paint(line, DIM))
 
@@ -121,7 +110,7 @@ class Reporter:
 
     @contextmanager
     def step(self, index: int, total: int, label: str) -> Iterator[StepState]:
-        """一个步骤：先打印「进行中」，退出时打印耗时和结果。"""
+        """Render a step and report its result and elapsed time."""
         state = StepState()
         started = time.monotonic()
         self._write(
@@ -154,7 +143,7 @@ class Reporter:
 
 
 class StepState:
-    """步骤里可以追加一句结果摘要，收尾时一起显示。"""
+    """Hold an optional summary to display when a step ends."""
 
     def __init__(self) -> None:
         self.note = ""
@@ -164,11 +153,11 @@ class StepState:
 
 
 class _CallbackReporter(Reporter):
-    """只给 log 回调发纯文本，供旧调用方和单测使用。"""
+    """Send plain-text notices to a log callback."""
 
     def __init__(self, log: Callable[[str], None]) -> None:
         self._log = log
-        self.stream = None  # 没有真实流，_write 已被覆写
+        self.stream = None
         self.color = False
         self.symbols = ASCII
 

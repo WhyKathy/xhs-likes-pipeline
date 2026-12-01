@@ -1,14 +1,4 @@
-"""LLM 写稿：把素材包按主题写成汇总正文，落进 drafts/ 供 summary build 组装。
-
-模型调用统一走 `llm.chat`，本模块只管 prompt、对账、落盘。
-
-三条硬约束（PRD §10.4 / §12.4）：
-  1. 对账不过不写盘。参与汇总的 note_id 缺一个都不行，重试一次仍缺就报失败。
-  2. 正文禁 [[ ]] 双链。vault 里没有单篇文件，双链只会变成死链。
-  3. 不配 LLM 就报错退出，不产空草稿、不假装成功。
-
-草稿存在且对账通过时跳过，不重复烧 token。调用方可用 chat_fn 注入假客户端做测试。
-"""
+"""Generate topic drafts from source packs for the Obsidian writer."""
 
 from __future__ import annotations
 
@@ -17,7 +7,7 @@ import re
 from pathlib import Path
 
 from . import classifier, llm, store
-from .llm import LLMError as ComposeError  # 历史名称，外部代码与测试按它捕获
+from .llm import LLMError as ComposeError
 from .summary import DRAFT_INPUT, missing_ids, read_draft, sha256, slug, topics_of
 
 SYSTEM_PROMPT = """你在给一个人的小红书收藏做主题汇总。素材是多条笔记，正文里可能有 OCR 识别出的图片文字。
@@ -40,7 +30,7 @@ SYSTEM_PROMPT = """你在给一个人的小红书收藏做主题汇总。素材�
 
 
 def _clean(text: str) -> str:
-    """去掉模型爱加的代码围栏；正文从 # 开始，前面的客套话一并丢掉。"""
+    """Strip Markdown fences and any prose before the first heading."""
     text = (text or "").strip()
     if text.startswith("```"):
         text = re.sub(r"^```[a-z]*\n?", "", text)
@@ -52,10 +42,7 @@ def _clean(text: str) -> str:
 
 
 def topic_payload(packs: list[Path], topic: str, note_ids: list[str]) -> str:
-    """把主题的所有分片拼成一次调用的 user 输入。
-
-    分片之间明确标出序号，让模型知道这是同一主题的连续素材，不是各写各的。
-    """
+    """Combine all packs in a topic into one model input."""
     parts = [f"主题：{topic}", f"本次要汇总 {len(note_ids)} 条素材。"]
     for i, p in enumerate(packs, 1):
         text = p.read_text(encoding="utf-8") if p.exists() else ""
@@ -72,10 +59,7 @@ def compose_topic(
     chat_fn=None,
     log=None,
 ) -> dict:
-    """写一个主题。返回 {action, reason, retries, calls}。
-
-    action: skipped / written / failed。失败时不写盘，已有草稿也不动。
-    """
+    """Generate and validate a draft for one topic."""
     say = log or (lambda *a: None)
     payload = topic_payload(packs, topic, note_ids)
     fingerprint = sha256(json.dumps([SYSTEM_PROMPT, payload, note_ids], ensure_ascii=False))
@@ -127,7 +111,7 @@ def build_drafts(
     chat_fn=None,
     log=None,
 ) -> dict:
-    """按计划写全部主题的草稿。单个主题失败不影响其余。"""
+    """Generate drafts independently so one failure does not stop other topics."""
     say = log or (lambda *a: None)
     plan = json.loads(Path(plan_path).read_text(encoding="utf-8"))
     topic_ids = topics_of(plan)

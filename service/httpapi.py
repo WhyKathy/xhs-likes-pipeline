@@ -1,9 +1,4 @@
-"""本地 HTTP 接口（纯标准库）。
-
-刻意不开 CORS：`/ping` 会返回配对 token，如果允许跨域读取，任何网页只要知道
-端口号就能拿到 token 再把数据 POST 进来。采集端是本地 Python 进程（请求不经过
-浏览器同源策略），本来也不需要 CORS。
-"""
+"""Loopback HTTP endpoints for local capture and queue management."""
 
 from __future__ import annotations
 
@@ -12,27 +7,25 @@ import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
-from . import __version__, store
+from . import __version__, detail, store
 from .config import APP_ID, MAX_BATCH_ITEMS, Config
 from .queue import Queue
-from .worker import token_of
 
-MAX_BODY = 1 << 20  # 1MB：300 条链接的批次远小于这个数
+MAX_BODY = 1 << 20  # Maximum JSON body size in bytes.
 
 
 class Handler(BaseHTTPRequestHandler):
     server_version = f"{APP_ID}/{__version__}"
     protocol_version = "HTTP/1.1"
 
-    # 由 create_server 注入
+    # Injected by create_server before request handling.
     cfg: Config
     queue: Queue
 
-    def log_message(self, fmt, *args):  # 默认实现会往 stderr 刷每一条请求
+    def log_message(self, fmt, *args):
         if self.server.verbose:  # type: ignore[attr-defined]
             super().log_message(fmt, *args)
 
-    # ------------------------------------------------------------ 响应
 
     def _json(self, code: int, obj: dict) -> None:
         body = json.dumps(obj, ensure_ascii=False).encode("utf-8")
@@ -60,26 +53,20 @@ class Handler(BaseHTTPRequestHandler):
             self._json(400, {"error": f"请求体为空或超过 {MAX_BODY} 字节"})
             return None
         try:
-            return json.loads(self.rfile.read(n).decode("utf-8", "replace"))
+            body = json.loads(self.rfile.read(n).decode("utf-8"))
         except (json.JSONDecodeError, UnicodeDecodeError) as e:
             self._json(400, {"error": f"JSON 解析失败: {e}"})
             return None
+        if not isinstance(body, dict):
+            self._json(400, {"error": "请求体必须是 JSON 对象"})
+            return None
+        return body
 
-    # ------------------------------------------------------------ 路由
 
     def do_GET(self):
         u = urlparse(self.path)
         if u.path == "/ping":
-            # 不需要 token：这个接口本身就是用来取 token 的
-            self._json(
-                200,
-                {
-                    "app": APP_ID,
-                    "version": __version__,
-                    "token": self.cfg.token,
-                    "data_dir": str(self.cfg.data_dir),
-                },
-            )
+            self._json(200, {"app": APP_ID, "version": __version__})
             return
 
         if u.path == "/v1/jobs":
@@ -131,12 +118,7 @@ class Handler(BaseHTTPRequestHandler):
         self._json(404, {"error": "not found"})
 
     def _comments(self, body: dict) -> None:
-        """单独收评论。
-
-        为什么不是塞进 ingest：评论只在你点开笔记滑到评论区时才旁听到，
-        时间上通常晚于列表采集（那时这篇早采完了，ingest 会返回 skipped）。
-        所以需要一个"事后补写"的入口。
-        """
+        """Store comments or stage them until the note is archived."""
         try:
             note_id = store.validate_note_id(str(body.get("note_id") or ""))
         except store.ValidationError as e:
@@ -180,11 +162,10 @@ class Handler(BaseHTTPRequestHandler):
             self._json(200, {"saved": n, "mode": "written"})
             return
 
-        # 素材还没采 → 先存着，worker 处理这篇时带走
+        # Stage comments for the worker when the archive does not exist yet.
         n = store.stash_comments(self.cfg.state_dir, note_id, clean)
         self._json(200, {"saved": n, "mode": "stashed"})
 
-    # ------------------------------------------------------------ 核心
 
     def _ingest(self, body: dict) -> None:
         batch_id = str(body.get("batch_id") or "")
@@ -197,7 +178,7 @@ class Handler(BaseHTTPRequestHandler):
             return
 
         results = []
-        # 逐条判定，一条坏不影响整批 —— 脚本侧按 per-item 状态决定写不写 processed
+        # Return an independent result for each item.
         for it in items:
             if not isinstance(it, dict):
                 results.append({"note_id": "", "status": "rejected", "reason": "item 非对象"})
@@ -211,8 +192,7 @@ class Handler(BaseHTTPRequestHandler):
                 continue
 
             url = str(it.get("source_url") or "")
-            # token 校验放在服务端做，脚本侧那道只是为了早点发现；这里才是权威
-            if not token_of(url):
+            if not detail.token_of(url):
                 results.append(
                     {"note_id": note_id, "status": "rejected", "reason": "source_url 缺 xsec_token"}
                 )
@@ -234,7 +214,6 @@ class Handler(BaseHTTPRequestHandler):
             elif st == "queued":
                 results.append({"note_id": note_id, "status": "queued", "reason": "重投"})
             else:
-                # exists：已在队列或已完成 → 对脚本而言等价于"已受理"，写 processed
                 results.append({"note_id": note_id, "status": "skipped", "reason": "队列中已存在"})
 
         self._json(202, {"batch_id": batch_id, "results": results})

@@ -1,10 +1,4 @@
-"""一条命令跑完全流程（PRD §12）。
-
-编排本身不重新实现任何一步，只按固定顺序调用现成命令；唯一内联的是「自动分类」，
-因为它要在导入后、勾选前把 pending 素材变成 confirmed，现有命令里没有这个动作。
-
-两个永远不能自动化的动作不在本模块里：Chrome 扫码登录、人在 manual 段写补充。
-"""
+"""Run the offline archive-to-Obsidian workflow from the CLI."""
 
 from __future__ import annotations
 
@@ -17,9 +11,7 @@ from pathlib import Path
 
 from . import classifier, compose, config, llm, selection, taxonomy, term
 
-ROOT = Path(__file__).resolve().parent.parent
-
-# 键是 --from 的步号（兼容旧用法），显示时从 1 数到 6。
+# Display steps from 1 while preserving the CLI's zero-based --from option.
 STEPS = {
     0: "环境检查",
     1: "数据入库",
@@ -31,21 +23,23 @@ STEPS = {
 TOTAL = len(STEPS)
 
 class PipelineError(RuntimeError):
-    """某一步失败，调用方据此退出。"""
+    """A workflow step failed."""
 
 
 def _run_cmd(argv: list[str], reporter: term.Reporter) -> None:
-    """跑一条子命令。子进程的每行输出都缩进，失败说清是哪一步。"""
-    parts = [str(a) for a in argv]
-    if parts[1:2] == ["-m"]:
-        shown = "python -m " + " ".join(parts[2:])
-    else:
-        shown = "python " + " ".join(parts[1:])
-    reporter.detail("$ " + shown)
+    """Run a workflow command and stream its output through the reporter."""
+    frozen = getattr(sys, "frozen", False)
+    prefix = (sys.executable,) if frozen else (sys.executable, "-m", "service")
+    env = os.environ.copy()
+    if frozen:
+        env["PYINSTALLER_RESET_ENVIRONMENT"] = "1"
+    reporter.detail("$ " + ("xhs " if frozen else "python -m service ") + " ".join(argv))
     try:
         proc = subprocess.Popen(
-            argv, cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-            text=True, errors="replace", bufsize=1,
+            [*prefix, *argv], env=env,
+            cwd=None if frozen else Path(__file__).resolve().parents[1],
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+            encoding="utf-8" if frozen else None, errors="replace", bufsize=1,
         )
     except OSError as e:
         raise PipelineError(f"启动失败：{type(e).__name__}") from None
@@ -64,12 +58,7 @@ def auto_classify(
     chat_fn=None,
     log=None,
 ) -> dict:
-    """把 pending 素材的「主题」翻成大类并确认。
-
-    主题在采集期就定过了（worker 存进 suggest_category），这里绝大多数条目只需查表；
-    只有采集时没配 LLM、或模型没挑出来的条目，才补一次调用。
-    Returns classified, failed, and lookup counts.
-    """
+    """Confirm available topic suggestions under their taxonomy categories."""
     say = log or (lambda *a: None)
     if not db_path.exists():
         raise PipelineError(f"缺少源数据库：{db_path}，先跑 db import")
@@ -154,7 +143,7 @@ def run_all(
     log=None,
     reporter: term.Reporter | None = None,
 ) -> dict:
-    """按 0→5 顺序执行。dry_run 跑完 step 0–3（到勾选与分包），不调 LLM、不写知识库。"""
+    """Run all workflow stages or resume at a selected stage."""
     report = reporter or term.Reporter.from_log(log)
     cfg = config.Config().ensure()
     vault = Path(os.path.expanduser(str(vault))).resolve()
@@ -167,7 +156,7 @@ def run_all(
     stats: dict[str, object] = {}
 
     def run(step: int, work):
-        """统一包装一步：显示开始/完成/耗时，失败由 Reporter 打叉。"""
+        """Report the start, result, and duration of a workflow step."""
         n = step + 1
         if from_step > step:
             report.skip(n, TOTAL, STEPS[step], f"--from {from_step}")
@@ -177,10 +166,10 @@ def run_all(
             steps_done.append(step)
             return result
 
-    run(0, lambda state: _run_cmd([sys.executable, "-m", "service", "doctor"], report))
+    run(0, lambda state: _run_cmd(["doctor"], report))
 
     def import_step(state):
-        argv = [sys.executable, "-m", "service", "db", "import"]
+        argv = ["db", "import"]
         if rebuild:
             argv.append("--rebuild")
         _run_cmd(argv, report)
@@ -203,14 +192,14 @@ def run_all(
     run(2, classify_step)
 
     def select_step(state):
-        _run_cmd([sys.executable, str(ROOT / "tools" / "kb_build.py"), "select"], report)
+        _run_cmd(["_kb", "select"], report)
         if all_cats:
             csv_path = cfg.data_dir / "derived" / "selection.csv"
             rows = selection.load(csv_path)
             selection.apply_choice(rows, {r["大类"] for r in rows}, True)
             selection.save(csv_path, rows)
             report.detail(f"已全选 {len(rows)} 个大类")
-        _run_cmd([sys.executable, str(ROOT / "tools" / "kb_build.py"), "plan"], report)
+        _run_cmd(["_kb", "plan"], report)
 
     run(3, select_step)
 
@@ -247,7 +236,7 @@ def run_all(
 
     def build_step(state):
         _run_cmd(
-            [sys.executable, "-m", "service", "summary", "build",
+            ["summary", "build",
              "--vault", str(vault), "--apply"],
             report,
         )

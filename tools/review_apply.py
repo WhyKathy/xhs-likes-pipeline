@@ -1,20 +1,21 @@
 #!/usr/bin/env python3
-"""把人工复核判定批量写入 meta 的人工字段。
+"""Apply a complete set of manual review decisions to archived notes.
 
-输入是 JSON 数组，每项：note_id / final / verdict / reason。
-verdict = confirmed 时必须给出 final；skipped 时 final 必须为空。
-只写 human_* / review_status / need_further_process，不碰 system_suggest_*。
+The JSON array contains note_id, final, verdict, and an optional reason.
+A confirmed note requires a final category, and a skipped note leaves it empty.
 """
 from __future__ import annotations
 
 import argparse
 import json
 import sys
-from datetime import datetime, timezone, timedelta
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-RAW = ROOT / "data" / "raw"
+sys.path.insert(0, str(ROOT))
+
+from service import store  # noqa: E402
+from service.config import Config  # noqa: E402
 
 
 def load_map(path: Path) -> dict[str, dict]:
@@ -23,6 +24,8 @@ def load_map(path: Path) -> dict[str, dict]:
         raise ValueError("映射文件必须是 JSON 数组")
     out = {}
     for row in data:
+        if not isinstance(row, dict):
+            raise ValueError("每条复核记录须为 JSON 对象")
         nid = row.get("note_id", "")
         verdict = row.get("verdict", "")
         final = row.get("final", "")
@@ -41,13 +44,18 @@ def load_map(path: Path) -> dict[str, dict]:
 
 
 def main() -> int:
-    ap = argparse.ArgumentParser(description=__doc__)
+    ap = argparse.ArgumentParser(description="将人工复核结果写回原始档案")
     ap.add_argument("--map", required=True, help="判定映射 JSON 路径")
     ap.add_argument("--dry-run", action="store_true", help="只校验不写入")
     args = ap.parse_args()
 
-    mp = load_map(Path(args.map))
-    dirs = sorted(d for d in RAW.glob("note_*") if (d / "meta.json").exists())
+    try:
+        mp = load_map(Path(args.map))
+    except (ValueError, OSError) as exc:
+        print(f"[review] {exc}", file=sys.stderr)
+        return 2
+    raw = Config().raw_dir
+    dirs = sorted(d for d in raw.glob("note_*") if (d / "meta.json").exists())
     actual = {d.name[5:] for d in dirs}
     if set(mp) != actual:
         missing = sorted(actual - set(mp))
@@ -59,7 +67,15 @@ def main() -> int:
             print("  多:", extra[:10])
         return 2
 
-    now = datetime.now(timezone(timedelta(hours=8))).isoformat(timespec="seconds")
+    now = store.now_iso()
+    records = {}
+    for directory in dirs:
+        note_id = directory.name[5:]
+        meta = store.read_meta(raw, note_id)
+        if not isinstance(meta, dict):
+            print(f"[review] {note_id} 的 meta.json 无效", file=sys.stderr)
+            return 2
+        records[note_id] = meta
     n_confirm = sum(1 for r in mp.values() if r["verdict"] == "confirmed")
     n_skip = len(mp) - n_confirm
     print(f"[review] {len(mp)} 条：confirmed={n_confirm} skipped={n_skip}")
@@ -67,20 +83,12 @@ def main() -> int:
         print("[review] dry-run 通过，未写入")
         return 0
 
-    changed = 0
-    for d in dirs:
-        nid = d.name[5:]
-        row = mp[nid]
-        p = d / "meta.json"
-        meta = json.loads(p.read_text(encoding="utf-8"))
-        meta["human_final_category"] = row["final"]
-        meta["human_updated_at"] = now
-        meta["review_status"] = row["verdict"]
-        meta["need_further_process"] = False
-        p.write_text(json.dumps(meta, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-        changed += 1
-
-    print(f"[review] 已写入 {changed} 条，时间 {now}")
+    for note_id, meta in records.items():
+        decision = mp[note_id]
+        meta.update(human_final_category=decision["final"], human_updated_at=now,
+                    review_status=decision["verdict"], need_further_process=False)
+        store.write_meta(raw, note_id, meta)
+    print(f"[review] 已写入 {len(records)} 条，时间 {now}")
     return 0
 
 

@@ -72,6 +72,13 @@ class LibraryTest(unittest.TestCase):
         finally:
             conn.close()
 
+    def test_non_object_metadata_is_skipped(self):
+        note_id = "a" * 24
+        directory = make_note(self.raw, note_id)
+        (directory / "meta.json").write_text("[]", encoding="utf-8")
+        self.assertFalse(store.is_done(self.raw, note_id))
+        self.assertEqual(library.import_notes(self.raw, self.db)["total"], 0)
+
     def test_missing_media_marks_partial(self):
         make_note(self.raw, "c" * 24, status="ok", media=3, write_files=False)
         library.import_notes(self.raw, self.db)

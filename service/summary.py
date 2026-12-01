@@ -1,19 +1,4 @@
-"""知识库汇总：把正文草稿组装成 vault 里的 md，并保护人工补充段。
-
-分工是刻意的：
-
-  程序  frontmatter、段落标记、对账（正文引用的 note_id 是否覆盖计划里的全部）、
-        写盘、冲突检测
-  人    正文本身
-
-正文不由程序拼装，因为汇总质量取决于「读完几十条笔记后怎么组织观点」，
-拼接做不到；但机械部分必须由程序兜住——尤其是不能把人写进去的补充覆盖掉。
-
-md 内两段标记是这套保护的基础：
-
-    <!-- generated:begin --> … <!-- generated:end -->   程序写，重算时整段替换
-    <!-- manual:begin -->   … <!-- manual:end -->       人写，重算时原样保留
-"""
+"""Assemble topic drafts into vault files and preserve user-edited sections."""
 
 from __future__ import annotations
 
@@ -40,17 +25,13 @@ NOTE_ID_RE = re.compile(r"\b[0-9a-f]{24}\b")
 
 MANUAL_STUB = "## 我的补充"
 
-# 冲突类型：说清「为什么没写」，人才能决定要不要强写
-CONFLICT_MANUAL_DOC = "manual_doc"          # 文件存在但没有任何标记，判为人工文档
-CONFLICT_EDITED = "generated_edited"        # 有标记但 generated 段被手工改过
-CONFLICT_UNTERMINATED = "section_unterminated"  # 标记不成对，段边界无法确定
+CONFLICT_MANUAL_DOC = "manual_doc"
+CONFLICT_EDITED = "generated_edited"
+CONFLICT_UNTERMINATED = "section_unterminated"
 
 
 def sha256(text: str) -> str:
     return "sha256:" + hashlib.sha256(text.encode("utf-8")).hexdigest()
-
-
-# ---------------------------------------------------------------- 解析
 
 
 def parse(text: str) -> dict:
@@ -120,16 +101,9 @@ def read_draft(path: Path) -> tuple[str, str]:
 
 
 def missing_ids(text: str, note_ids: list[str]) -> list[str]:
-    """对账：计划里参与汇总的 note_id，必须都在正文（含来源索引）里出现。
-
-    这是「不丢料」的唯一硬检查。漏了就不能写盘——写进去的 md 看起来完整，
-    实际上有一部分素材从此没人知道它被汇总过。
-    """
+    """Find planned source IDs missing from the draft or its source index."""
     present = set(NOTE_ID_RE.findall(text))
     return [n for n in note_ids if n not in present]
-
-
-# ---------------------------------------------------------------- 写盘
 
 
 def load_state(path: Path) -> dict:
@@ -156,14 +130,7 @@ def write_one(
     key: str,
     dry_run: bool = True,
 ) -> dict:
-    """写一份 md。返回 {action, reason}。
-
-    action：created / updated / unchanged / manual_only / conflict / would_*
-
-    判断顺序是有意的：先看正文有没有变，再看 manual 动没动。「正文没变就不写盘」
-    必须在时间戳之前判断——否则每跑一次 `generated_at` 都不同，永远判成「内容变了」，
-    幂等就没了。
-    """
+    """Write one topic summary and report its result or conflict."""
     md_path = Path(md_path)
     now = store.now_iso()
     generated = generated.replace("\r\n", "\n").strip("\n")
@@ -177,9 +144,7 @@ def write_one(
         if not dry_run:
             text = compose(meta, generated, "")
             store.atomic_write_text(md_path, text)
-            # manual_hash 用「写完之后解析出来的内容」算，不能用 MANUAL_STUB 直接算：
-            # 落盘时首尾换行会被吃掉，算出来的 hash 和下一次解析的结果对不上，
-            # 第二次跑就会误判成「人补过内容」。
+            # Hash the parsed manual section so newline normalization matches later runs.
             state["topics"][key] = {
                 "md_path": str(md_path),
                 "generated_hash": new_hash,
@@ -210,8 +175,7 @@ def write_one(
     relocated = prev is not None and prev.get("md_path") != str(md_path)
 
     if prev is None:
-        # 没有 state 记录就无法判断这段有没有被人改过。首次纳管：把当前内容记为基线，
-        # 允许本次写入并在输出里说明——否则第一次跑永远写不进去。
+        # Adopt an existing generated section as the first baseline.
         state["topics"][key] = {
             "md_path": str(md_path),
             "generated_hash": old_gen_hash,
@@ -237,7 +201,7 @@ def write_one(
                 if relocated:
                     state["topics"][key]["md_path"] = str(md_path)
             return {"action": "manual_only", "reason": "正文未变，仅登记人工补充"}
-        # vault 换根后内容可能一字未改；正文不用重写，但状态必须落到新路径。
+        # Record the new vault path even if the file content is unchanged.
         if relocated and not dry_run:
             state["topics"][key]["md_path"] = str(md_path)
         return {"action": prefix + "unchanged", "reason": "内容一致，未写盘"}
@@ -258,7 +222,7 @@ def write_one(
 
 
 def check_vault(vault: Path, target: str) -> Path:
-    """目标目录必须在 vault 内。resolve 后比对前缀，挡住 ../ 与符号链接逃逸。"""
+    """Resolve the target and reject paths outside the vault, including symlinks."""
     root = Path(vault).resolve()
     dest = (root / target).resolve()
     if dest != root and root not in dest.parents:
@@ -267,12 +231,12 @@ def check_vault(vault: Path, target: str) -> Path:
 
 
 def slug(topic: str) -> str:
-    """主题名转文件名：空白折成下划线，与编排工具保持一致。"""
+    """Collapse whitespace to underscores for a topic filename."""
     return re.sub(r"\s+", "_", topic.strip())
 
 
 def topics_of(plan: dict) -> dict[tuple[str, str], list[str]]:
-    """从计划里还原「(大类, 主题) → note_id 列表」。分片不影响主题归属。"""
+    """Collect source IDs per topic across all packs."""
     out: dict[tuple[str, str], list[str]] = {}
     for p in plan.get("packs", []):
         key = (p["category"], p["topic"])
@@ -292,15 +256,10 @@ def build_all(
     only: str | None = None,
     allowed: set[str] | None = None,
 ) -> dict:
-    """遍历计划里的主题，把草稿组装进 vault。
-
-    草稿约定放 `{drafts}/<大类>/<主题>.md`，内容是正文（含来源索引）。
-    没有草稿的主题跳过并报出——空的主题不该产出空文件。
-    `allowed` 是勾选清单里的大类集合；None 表示不按勾选过滤。
-    """
+    """Assemble the planned topic drafts into vault files."""
     plan = json.loads(Path(plan_path).read_text(encoding="utf-8"))
     state = load_state(Path(state_path))
-    state["conflicts"] = []          # 每次跑重新收集，避免历史冲突一直挂着
+    state["conflicts"] = []
 
     counts: dict[str, int] = {}
     details: list[tuple[str, str, str]] = []
@@ -328,7 +287,7 @@ def build_all(
             conflicts.append((key, f"正文漏了 {len(lost)} 条 note_id：{', '.join(lost[:3])}…"))
             continue
         if "[[" in body:
-            # vault 里没有单篇文件，[[note_id]] 只会变成一批未创建的红色链接
+            # Use source links since the vault contains summaries rather than individual notes.
             counts["wikilink"] = counts.get("wikilink", 0) + 1
             conflicts.append((key, "正文含 [[ ]] 双链；vault 里没有对应文件，回看原文应走数据库"))
             continue

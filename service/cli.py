@@ -1,9 +1,4 @@
-"""命令行入口。完整子命令与参数见 `python -m service --help`。
-
-最常用的两条：
-    python -m service run --all --vault PATH   # 一条命令跑完：入库→分类→分包→写稿→入库
-    python -m service llm login                # 用 ChatGPT 会员登录（免 API key）
-"""
+"""Command-line entry points for capture, search, and export."""
 
 from __future__ import annotations
 
@@ -17,8 +12,8 @@ import threading
 import unicodedata
 from pathlib import Path
 
-from . import __version__, classifier, detail, library, ocr, pipeline, selection, siwc, store, summary, term
-from .config import APP_ID, Config, load_or_create_token, pick_port, save_port
+from . import __version__, classifier, detail, library, manual, ocr, pipeline, selection, siwc, store, summary, term
+from .config import APP_ID, LOOPBACK, Config, load_or_create_token, pick_port, save_port
 from .httpapi import create_server, serve_in_thread
 from .queue import Queue
 from .worker import Pipeline, WorkerThread
@@ -41,9 +36,6 @@ def _banner(cfg: Config, port: int) -> None:
     print()
 
 
-# ---------------------------------------------------------------- serve
-
-
 def cmd_serve(args) -> int:
     cfg = Config().ensure()
     load_or_create_token(cfg)
@@ -51,13 +43,9 @@ def cmd_serve(args) -> int:
 
     fetcher = None
     if not args.no_browser:
-        # 默认走浏览器。原因不是偏好而是事实：匿名 GET 带 token 只能拿到一个
-        # 没有 note 数据的壳（实测 806 条里绝大多数），正文是登录后服务端才渲染的。
-        # 默认关掉浏览器等于默认让队列空转并把每条都判成 invalid——这个坑已经
-        # 踩过一次，所以把安全的那条设为默认。
         from .browser import BrowserFetch
 
-        fetcher = BrowserFetch(cfg.data_dir / "browser-profile", _log, headless=args.headless)
+        fetcher = BrowserFetch(cfg.browser_profile, _log, headless=args.headless)
 
     pipe = Pipeline(
         cfg,
@@ -67,8 +55,6 @@ def cmd_serve(args) -> int:
         enable_llm=not args.no_llm,
         log=_log,
         fetcher=fetcher,
-        # 同一个浏览器上下文兼顾图片 403 降级：页面里 fetch 的指纹与 cookie
-        # 都是登录态的，裸连接 403 时能接上，不必另起一套凭证处理。
         media_fallback=fetcher.fetch_image if fetcher is not None else None,
     )
 
@@ -87,8 +73,6 @@ def cmd_serve(args) -> int:
 
     port = pick_port(preferred=args.port)
     httpd = create_server(cfg, queue, args.host, port, verbose=args.verbose)
-    # 端口确定后写一次；采集端靠这个文件里的 token 配对，写晚了也没关系，
-    # 因为 /ping 本身就会返回 token。
     save_port(cfg, port)
     serve_in_thread(httpd)
 
@@ -117,9 +101,6 @@ def cmd_serve(args) -> int:
         worker.join(timeout=5)
         print(f"[shutdown] 本次处理 {worker.processed} 条；队列残留 {queue.stats()}", flush=True)
     return 0
-
-
-# ---------------------------------------------------------------- 运维
 
 
 def cmd_stats(args) -> int:
@@ -152,16 +133,7 @@ def cmd_revive(args) -> int:
 
 
 def cmd_refetch(args) -> int:
-    """把「队列说完成了、落盘其实不完整」的作业重新排队。
-
-    为什么要这个命令：数据缺口有两种来源——请求失败（队列里看得见，failed/dead）
-    和请求成功但内容没落全（partial + 媒体为 0）。后者在统计里只表现为一个
-    partial 计数，没人知道具体是哪几篇、也不知道该补哪几篇。这个命令把
-    "缺什么"翻译成"重排哪几条"，跑完一轮队列就自愈了。
-
-    判据只有一个：store.is_done()。它是全项目对"这篇齐不齐"的唯一口径，
-    别再另写一套——口径一多，就会出现"报表说齐了、磁盘上空着"。
-    """
+    """Requeue completed jobs whose files no longer pass the archive contract."""
     cfg = Config().ensure()
     queue = Queue(cfg.queue_db)
     ids = queue.done_ids()
@@ -185,7 +157,7 @@ def cmd_doctor(args) -> int:
     print(f"Python      {sys.version.split()[0]}")
     print(f"数据目录    {cfg.data_dir}")
 
-    # 写权限：不是"目录存在"就算过，要真写一个文件
+    # Test write permissions by creating a file.
     probe = cfg.state_dir / ".probe"
     try:
         probe.write_text("ok", encoding="utf-8")
@@ -223,11 +195,7 @@ def cmd_doctor(args) -> int:
 
 
 def cmd_reparse(args) -> int:
-    """用存档 HTML 重新解析。
-
-    这是 detail.html.gz 存在的唯一理由：解析规则一改（小红书改字段、我们改归一逻辑），
-    可以直接回填，不必重新请求一遍站点。
-    """
+    """Reparse saved HTML without making a network request."""
     cfg = Config().ensure()
     pipe = Pipeline(cfg, Queue(cfg.queue_db), enable_ocr=False, enable_llm=False, log=_log)
 
@@ -264,7 +232,7 @@ def cmd_reparse(args) -> int:
                 "content_hash": store.content_hash(parsed["title"], parsed["desc"]),
                 "source_status": old.get("source_status", "ok"),
                 "media": old.get("media", []),
-                # 上一轮的系统建议保留：重解析不等于要重跑 LLM
+                # Keep classification suggestions when reparsing saved HTML.
                 "system_suggest_category": old.get("system_suggest_category", ""),
                 "system_suggest_confidence": old.get("system_suggest_confidence", "low"),
                 "system_suggest_model": old.get("system_suggest_model", ""),
@@ -282,13 +250,7 @@ def cmd_reparse(args) -> int:
 
 
 def cmd_probe(args) -> int:
-    """匿名抓一次详情页，报告它到底卡在哪一步。
-
-    这一步不写任何数据、不碰队列，纯诊断。存在的理由：整个方案有一个前提没验证过——
-    带 xsec_token 的详情页，一个没有任何 cookie 的客户端能不能打开。
-    用浏览器无痕窗口人工观察是主观的，还容易被"页面上有登录按钮"误导；
-    这里直接把响应拆开看结构。
-    """
+    """Diagnose one note detail page with an unauthenticated request."""
     text = args.url or args.note_id or ""
     if not text.strip():
         print("用法：python -m service probe '<笔记链接或分享文案>'")
@@ -357,12 +319,8 @@ def cmd_probe(args) -> int:
 
 
 def cmd_capture(args) -> int:
-    """开一个真实 Chrome，扫码登录后自动进赞过页往下采集。
-
-    只读页面自己发出的响应，不构造业务请求、不复现签名。
-    登录态存在 data/browser-profile/，只能由用户自己扫码建立，之后的会话复用。
-    """
-    from .browser import Capturer
+    """Open the liked-note list in the user's Chrome session."""
+    from .capture import Capturer
 
     cfg = Config().ensure()
     cap = Capturer(
@@ -375,11 +333,8 @@ def cmd_capture(args) -> int:
     return cap.run()
 
 
-# ---------------------------------------------------------------- db
-
-
 def _open_lib(cfg: Config):
-    """只读打开库；不存在时给一句能照做的提示，而不是抛栈。"""
+    """Open the library read-only and explain how to create it if it is missing."""
     try:
         return library.open_db(cfg.library_db, readonly=True)
     except FileNotFoundError as e:
@@ -397,6 +352,19 @@ def cmd_db_import(args) -> int:
         f"排除 {st['excluded']}（非 ok/partial）"
     )
     print(f"库内共 {st['total']} 条 → {cfg.library_db}")
+    return 0
+
+
+def cmd_db_add(args) -> int:
+    try:
+        notes = manual.read_notes(Path(args.file))
+        cfg = Config().ensure()
+        added, skipped = manual.archive_notes(cfg.raw_dir, notes)
+        stats = library.import_notes(cfg.raw_dir, cfg.library_db)
+    except (ValueError, OSError) as exc:
+        print(f"✗ {exc}", file=sys.stderr)
+        return 1
+    print(f"新增原始记录 {added} 条｜已有跳过 {skipped} 条｜库内共 {stats['total']} 条")
     return 0
 
 
@@ -482,7 +450,7 @@ def cmd_db_sql(args) -> int:
     except ValueError as e:
         print(f"✗ {e}")
         return 2
-    except Exception as e:  # sqlite3.OperationalError：查询本身写错了
+    except Exception as e:
         print(f"✗ SQL 执行失败：{e}")
         return 2
     finally:
@@ -559,7 +527,7 @@ def cmd_select(args) -> int:
 
 
 def _dw(s: str) -> int:
-    """显示宽度：中文算两格，否则表格对不齐。"""
+    """Count wide Unicode characters as two terminal columns."""
     return sum(2 if unicodedata.east_asian_width(c) in "WF" else 1 for c in s)
 
 
@@ -714,16 +682,13 @@ def cmd_summary_build(args) -> int:
     return 0 if not res["conflicts"] else 1
 
 
-# ---------------------------------------------------------------- 入口
-
-
 def main(argv: list[str] | None = None) -> int:
     p = argparse.ArgumentParser(prog="service", description="小红书点赞采集流水线 · 本地服务")
     p.add_argument("--version", action="version", version=__version__)
     sub = p.add_subparsers(dest="cmd")
 
     s = sub.add_parser("serve", help="启动服务（默认）")
-    s.add_argument("--host", default="127.0.0.1", help="默认只绑本机回环，不要改成 0.0.0.0")
+    s.add_argument("--host", default=LOOPBACK, help="默认绑定本机回环地址")
     s.add_argument("--port", type=int, default=None, help="指定端口，默认在 27180–27185 里挑")
     s.add_argument("--poll", type=float, default=1.0, help="队列空转轮询间隔（秒）")
     s.add_argument("--no-ocr", action="store_true", help="关闭 OCR")
@@ -785,6 +750,10 @@ def main(argv: list[str] | None = None) -> int:
     dbi.add_argument("--rebuild", action="store_true", help="清空后整库重建")
     dbi.add_argument("-q", "--quiet", action="store_true", help="不打印提交进度")
     dbi.set_defaults(func=cmd_db_import)
+
+    dba = dbs.add_parser("add", help="离线导入自己整理的笔记 JSONL")
+    dba.add_argument("file", metavar="FILE")
+    dba.set_defaults(func=cmd_db_add)
 
     dbh = dbs.add_parser("show", help="看单篇原文与字段")
     dbh.add_argument("note_id")

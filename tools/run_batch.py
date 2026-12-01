@@ -1,8 +1,4 @@
-"""把队列跑到空为止（一次性批量消费，不开 HTTP 服务）。
-
-与 serve 内 WorkerThread 同一条路径（Pipeline.run_once），区别只是跑完就退出。
-用法：python3 tools/run_batch.py [--limit N] [--headless]
-"""
+"""Consume the local queue without starting an HTTP server."""
 
 from __future__ import annotations
 
@@ -51,7 +47,7 @@ def main(argv: list[str] | None = None) -> int:
 
     cfg = Config().ensure()
     queue = Queue(cfg.queue_db)
-    fetcher = BrowserFetch(cfg.data_dir / "browser-profile", log, headless=args.headless)
+    fetcher = BrowserFetch(cfg.browser_profile, log, headless=args.headless)
     pipe = Pipeline(
         cfg, queue, enable_ocr=True, enable_llm=False, log=log,
         fetcher=fetcher, media_fallback=fetcher.fetch_image,
@@ -105,7 +101,8 @@ def run_batch(pipe: Pipeline, queue: Queue, limit: int) -> int:
                 )
     except SiteRestricted as e:
         log(f"风控中断：{e}")
-        log("已停机。剩余作业原样留在队列，冷却（建议 30-60 分钟）后再跑即可。")
+        log("已停止，剩余作业保留在队列。请在小红书官方客户端查看账号状态。")
+        return 1
     except KeyboardInterrupt:
         log("收到中断")
     except Exception:

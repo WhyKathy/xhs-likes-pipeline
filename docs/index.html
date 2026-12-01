@@ -188,17 +188,6 @@
   .pbox.no li::before{content:"✕";color:var(--accent)}
   .pbox li span{font-family:var(--mono);font-size:12.2px;color:#4a3f2e}
 
-  /* ---------- roadmap ---------- */
-  .road{display:flex;flex-direction:column;border-top:1px solid var(--line)}
-  .row{
-    display:grid;grid-template-columns:64px 1fr 92px;gap:18px;align-items:center;
-    padding:16px 4px;border-bottom:1px solid var(--line-soft);font-size:13.8px;
-  }
-  .row .m{font-family:var(--mono);font-size:12px;color:var(--accent)}
-  .row .d{color:var(--ink-2)}
-  .row .s{font-size:11.5px;color:var(--muted);text-align:right;font-family:var(--mono)}
-  .row.done .s{color:var(--ok)}
-
   /* ---------- footer ---------- */
   footer{padding:52px 0 64px}
   .fnote{
@@ -240,7 +229,6 @@
       <a href="#arch">架构</a>
       <a href="#contract">数据契约</a>
       <a href="#privacy">隐私</a>
-      <a href="#roadmap">路线图</a>
     </div>
     <a class="gh" href="https://github.com/WhyKathy/xhs-likes-pipeline" target="_blank" rel="noopener">
       <svg width="15" height="15" viewBox="0 0 16 16" fill="currentColor"><path d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82a7.4 7.4 0 0 1 2-.27c.68 0 1.36.09 2 .27 1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A7.99 7.99 0 0 0 16 8c0-4.42-3.58-8-8-8z"/></svg>
@@ -252,18 +240,18 @@
 <header id="top">
   <div class="wrap hero">
     <div>
-      <div class="eyebrow">个人自动化工具 · 一期已可运行</div>
+      <div class="eyebrow">本地笔记归档</div>
       <h1>把赞过的笔记，<br>搬回<em>自己的知识库</em></h1>
       <p class="lede">
-        小红书「赞过」是一份只增不减的列表：搜不了、导不出、图片里的文字更是搜不到。
-        这条本地流水线把它抓成原始素材，给一条 AI 分类建议，剩下的判断权留给人。
+        把自己保存的小红书笔记导入本地 SQLite，按标题、正文和已有的 OCR 文本搜索。需要汇总时可以导出到 Obsidian。
       </p>
+      <p class="arch-note">维护者在使用线上采集时收到过「账号异常提醒」。遇到提醒、验证码或访问限制，请停止采集，改用已有档案或离线录入。</p>
       <div class="cta">
         <a class="btn btn-primary" href="https://github.com/WhyKathy/xhs-likes-pipeline" target="_blank" rel="noopener">
           查看源码
           <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2"><path d="M6 3l5 5-5 5"/></svg>
         </a>
-        <a class="btn btn-ghost" href="https://github.com/WhyKathy/xhs-likes-pipeline#快速开始" target="_blank" rel="noopener">使用说明</a>
+        <a class="btn btn-ghost" href="https://github.com/WhyKathy/xhs-likes-pipeline#下载即用" target="_blank" rel="noopener">使用说明</a>
       </div>
     </div>
 
@@ -286,28 +274,21 @@
     <div class="sec-head">
       <span class="sec-num">01</span>
       <div>
-        <h2>三条设计原则</h2>
-        <p>所有取舍服从这三条，冲突时一律选安全。</p>
+        <h2>录入、检索和汇总</h2>
       </div>
     </div>
     <div class="grid3">
       <div class="card">
-        <div class="k">TRIGGER</div>
-        <h3>人触发</h3>
-        <p>没有定时任务，没有后台轮询。只有你亲手打开「赞过」页时才工作。</p>
-        <p>随手点赞不等于立刻采集，手机端的赞会等下次开页面时一起带过来。</p>
+        <h3>离线录入</h3>
+        <p>用 JSONL 提供链接、标题、正文，运行 <code>python3 -m service db add notes.jsonl</code>。</p>
       </div>
       <div class="card">
-        <div class="k">PACING</div>
-        <h3>串行，慢慢来</h3>
-        <p>单批次串行处理，条目间隔 ≥ 3 秒，单轮上限 50 条，超限自动暂停。</p>
-        <p>请求间隔比请求总量更容易触发风控。</p>
+        <h3>SQLite 检索</h3>
+        <p>导入原始档案后，可按标题、正文和已有 OCR 文字查询。</p>
       </div>
       <div class="card">
-        <div class="k">CREDENTIAL</div>
-        <h3>凭证不出浏览器</h3>
-        <p>取数发生在页面内，本地服务只下载静态图片、跑 OCR 和分类。</p>
-        <p>服务端一旦持有登录态，泄露面就从「本机」变成「本机 + 一个长期有效凭证」。</p>
+        <h3>Obsidian 汇总</h3>
+        <p>选定分类后生成主题文档。启用模型时，所需文字会发送给配置的模型服务。</p>
       </div>
     </div>
   </div>
@@ -319,7 +300,7 @@
       <span class="sec-num">02</span>
       <div>
         <h2>一条笔记的旅程</h2>
-        <p>第三步是必经闸门，跳过它就永远进不了知识库。</p>
+        <p>线上采集和离线录入都会生成可导入 SQLite 的原始档案。</p>
       </div>
     </div>
     <div class="flow">
@@ -331,7 +312,7 @@
       <div class="step">
         <div class="n">2</div>
         <h4>整批投递</h4>
-        <p>攒批推到本机服务受理即返回；没连上就留着下次补发。</p>
+        <p>将笔记批量投递至本机队列，处理详情前可查看队列状态。</p>
       </div>
       <div class="step">
         <div class="n">3</div>
@@ -345,8 +326,8 @@
       </div>
       <div class="step">
         <div class="n">5</div>
-        <h4>汇总入库 <span style="font-weight:400;font-size:11px;color:var(--muted)">二期</span></h4>
-        <p>不可变卡片 + 每个目录一份可重算索引，写进 Obsidian。</p>
+        <h4>可选汇总</h4>
+        <p>分包生成草稿，检查后写入 Obsidian。</p>
       </div>
     </div>
   </div>
@@ -363,57 +344,27 @@
     </div>
     <div class="arch">
       <div class="panel">
-        <div class="ph"><b>采集端</b><span>Chrome + Playwright</span></div>
+        <div class="ph"><b>在线采集</b><span>Chrome + Playwright</span></div>
         <ul>
-          <li>自动进赞过页、自动下滑、CDP 读页面自身的响应</li>
-          <li>通用挖掘：任何一层同时有 note_id 与 xsec_token</li>
-          <li>垃圾占位卡过滤（举报页脚 / ｜…｜ 结构）</li>
-          <li>批次投递 + 指数退避 + 积压重发</li>
-        </ul>
-        <ul class="no">
-          <li>不发任何请求到小红书</li>
-          <li>不做 OCR</li>
-          <li>不做分类</li>
-          <li>不写本地文件</li>
+          <li>打开本人「赞过」列表，发现笔记并投递本机队列</li>
+          <li>访问受限时中止采集</li>
         </ul>
       </div>
       <div class="panel">
-        <div class="ph"><b>本地服务</b><span>无登录态</span></div>
+        <div class="ph"><b>整理和检索</b><span>SQLite</span></div>
         <ul>
-          <li>幂等入队（SQLite，重启不丢）</li>
-          <li>单消费者串行编排</li>
-          <li>静态图下载（直链普通 GET，不带凭证）</li>
-          <li>OCR → LLM 分类建议</li>
-        </ul>
-        <ul class="no">
-          <li>不请求需签名的业务接口</li>
-          <li>不持有 cookie / a1</li>
-          <li>不做并发抓取</li>
+          <li>导入已有档案或手工准备的 JSONL</li>
+          <li>查询标题、正文及已有 OCR 文本</li>
         </ul>
       </div>
       <div class="panel">
-        <div class="ph"><b>文件系统</b><span>私有</span></div>
+        <div class="ph"><b>本地文件</b><span>私有</span></div>
         <ul>
-          <li><code>data/raw/</code> 素材，永久保留</li>
-          <li><code>data/state/</code> 队列与同步状态</li>
-          <li>Vault 内卡片 + 索引（二期）</li>
-        </ul>
-        <ul class="no">
-          <li>素材永不删除，失效只标状态</li>
-          <li>目录整体 gitignore</li>
+          <li><code>data/raw/</code> 保存原始档案</li>
+          <li><code>data/state/</code> 保存 SQLite 库和队列</li>
         </ul>
       </div>
     </div>
-    <p class="arch-note">
-      为什么「列表」必须在浏览器里取：小红书的业务接口要 <code>x-s</code> / <code>x-t</code> / <code>x-s-common</code> 三个签名头，
-      签名由前端 JS 现场计算，输入含请求路径、请求体和 <code>a1</code> cookie。后端裸请求要么复现整套混淆算法（逆向，且一改就失效），
-      要么走不通。所以采集端一个业务请求都不发，只去读页面自己已经拿到的响应。<code>note_id</code> 与 <code>xsec_token</code> 就藏在那里面。
-      <br><br>
-      为什么「正文」必须在带登录态的浏览器里取：详情页 HTML 里内嵌了 <code>window.__INITIAL_STATE__</code>，
-      但匿名请求拿到的只是约 37KB 空壳——<code>__INITIAL_STATE__</code> 在，<code>noteDetailMap</code> 是空的。
-      正文由登录后的服务端下发，所以同一个 URL 必须由已登录的浏览器打开，裸 HTTP 拿不到。
-      既然结构化 JSON 就在页面里，就没有理由再解析 DOM。
-    </p>
   </div>
 </section>
 
@@ -423,7 +374,7 @@
       <span class="sec-num">04</span>
       <div>
         <h2>一条素材长什么样</h2>
-        <p>字段扁平、小写下划线，二期可直接映射成 Obsidian frontmatter。</p>
+        <p>原始资料和人工复核状态保存在每篇笔记的目录里。</p>
       </div>
     </div>
     <div class="split">
@@ -463,13 +414,12 @@
           <thead><tr><th>review_status</th><th>含义</th></tr></thead>
           <tbody>
             <tr><td class="st">pending</td><td>人还没看</td></tr>
-            <tr><td class="st ok">confirmed</td><td>已确认分类，才进知识库</td></tr>
-            <tr><td class="st">skipped</td><td>判定无沉淀价值，永久排除</td></tr>
+            <tr><td class="st ok">confirmed</td><td>人工已确认分类</td></tr>
+            <tr><td class="st">skipped</td><td>人工复核后标记为跳过</td></tr>
           </tbody>
         </table>
         <p style="font-size:13px;color:var(--muted);margin-top:20px">
-          <code>migrate_targets</code> 是数组：一条素材可以同时沉淀到多个知识库目录，
-          卡片全局唯一存放，多目录靠双链引用。
+          <code>migrate_targets</code> 保存复核时指定的知识库目标路径。
         </p>
       </div>
     </div>
@@ -512,44 +462,17 @@
   </div>
 </section>
 
-<section id="roadmap">
-  <div class="wrap">
-    <div class="sec-head">
-      <span class="sec-num">06</span>
-      <div>
-        <h2>路线图</h2>
-        <p>采集链路已实现，本地可跑通；真实账号的首次全量采集还没验过。</p>
-      </div>
-    </div>
-    <div class="road">
-      <div class="row done"><span class="m">M0</span><span class="d">spike：图片直链是否只需 Referer；详情页能否匿名取到 __INITIAL_STATE__</span><span class="s">已确认</span></div>
-      <div class="row done"><span class="m">M0'</span><span class="d">真账号验证：挖到 note_id 与 xsec_token 的配对，806 条全量归档</span><span class="s">已确认</span></div>
-      <div class="row done"><span class="m">M1</span><span class="d">骨架：目录契约、幂等 ingest、SQLite 持久队列、worker 单消费者</span><span class="s">完成</span></div>
-      <div class="row done"><span class="m">M2</span><span class="d">采集端：启动浏览器、自动下滑、读页面响应、通用挖掘、垃圾过滤、积压重发</span><span class="s">完成</span></div>
-      <div class="row done"><span class="m">M3</span><span class="d">详情解析 + 媒体下载 + OCR + LLM 分类建议（缺环境自动降级）</span><span class="s">完成</span></div>
-      <div class="row"><span class="m">M4</span><span class="d">人工复核：状态机与 dead/revive/reparse 已就绪，无管理界面</span><span class="s">部分</span></div>
-      <div class="row"><span class="m">M5</span><span class="d">汇总入库：不可变卡片 + 每目录可重算索引（二期）</span><span class="s">未开始</span></div>
-    </div>
-    <p style="margin-top:18px;font-size:12.5px;color:var(--muted);line-height:1.9">
-      195 个测试全部离线运行：契约 / 解析 / 队列 / 接口 / 取数 / 全链路 fixture。
-      不需要登录，也不请求真实站点。
-    </p>
-  </div>
-</section>
-
 <footer>
   <div class="wrap">
     <p class="fnote">
-      平台前端与接口会不定期变更，页面选择器属于预期维护项。本项目依靠使用者自己的浏览器会话工作，不逆向私有接口、
-      不绕过验证码，尽可能降低账号风险，但无法完全规避平台风控。使用即表示你理解并自行承担该风险；
-      请勿用于批量采集、商业抓取或任何违反平台条款的用途。
+      线上采集会访问小红书，可能收到账号提醒或遇到平台访问限制。离线录入、导入和搜索在本机运行。
     </p>
     <div class="fbar">
       <span>xhs-likes-pipeline · 数据留在本地</span>
       <span>
         <a href="https://github.com/WhyKathy/xhs-likes-pipeline" target="_blank" rel="noopener">GitHub</a>
         &nbsp;·&nbsp;
-        <a href="https://github.com/WhyKathy/xhs-likes-pipeline#快速开始" target="_blank" rel="noopener">使用说明</a>
+        <a href="https://github.com/WhyKathy/xhs-likes-pipeline#下载即用" target="_blank" rel="noopener">使用说明</a>
         &nbsp;·&nbsp; MIT
       </span>
     </div>

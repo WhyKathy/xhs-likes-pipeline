@@ -1,0 +1,83 @@
+name: Standalone release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: macos-15
+            asset: macos-arm64
+            binary: xhs
+          - runner: macos-15-intel
+            asset: macos-x64
+            binary: xhs
+          - runner: windows-2022
+            asset: windows-x64
+            binary: xhs.exe
+          - runner: ubuntu-22.04
+            asset: linux-x64
+            binary: xhs
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 20
+    env:
+      PYTHONUTF8: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install build tools
+        run: python -m pip install pyinstaller==6.15.0 playwright==1.65.2
+      - name: Build
+        run: python -m PyInstaller --noconfirm --clean --onefile --name xhs --paths . --add-data "templates:templates" service/__main__.py
+      - name: Test packaged executable
+        shell: bash
+        run: python tools/smoke_release.py "dist/${{ matrix.binary }}" "${GITHUB_REF_NAME#v}"
+      - name: Bundle download
+        shell: bash
+        run: |
+          asset="xhs-${GITHUB_REF_NAME#v}-${{ matrix.asset }}"
+          mkdir -p "download/$asset"
+          cp "dist/${{ matrix.binary }}" README.md LICENSE templates/sample-notes.jsonl "download/$asset/"
+          if [[ "${{ runner.os }}" == Windows ]]; then
+            cd download
+            python -m zipfile -c "$asset.zip" "$asset"
+          else
+            tar -czf "download/$asset.tar.gz" -C download "$asset"
+          fi
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.asset }}
+          path: |
+            download/*.tar.gz
+            download/*.zip
+
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: assets
+          merge-multiple: true
+      - name: Publish verified downloads
+        shell: bash
+        run: |
+          (cd assets && sha256sum -- *.zip *.tar.gz > SHA256SUMS)
+          awk '/^## \[/ { if (printing) exit; if (index($0, "[" version "]")) printing=1; next } printing' version="${GITHUB_REF_NAME#v}" CHANGELOG.md > notes.md
+          test -s notes.md
+          gh release create "$GITHUB_REF_NAME" assets/* --verify-tag --draft --title "$GITHUB_REF_NAME" --notes-file notes.md
+          gh release edit "$GITHUB_REF_NAME" --draft=false --latest

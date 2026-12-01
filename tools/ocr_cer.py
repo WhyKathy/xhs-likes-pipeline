@@ -1,24 +1,4 @@
-"""OCR 质量测量：字符错误率（CER）报告（AC-7）。
-
-标注集在 data/audit/ocr/ 下按组放（私有目录，不进仓库）：
-
-    data/audit/ocr/
-    ├─ normal/  01.png  01.txt  02.png  02.txt ...   # 印刷体清晰截图（计入均值）
-    ├─ lowres/  01.png  01.txt ...                   # 低清，单独统计
-    ├─ scaled/  01.png  01.txt ...                   # 截图缩放，单独统计
-    └─ dark/    01.png  01.txt ...                   # 深色背景，单独统计
-
-每张图片配一个同名 .txt，内容是**人工逐字校对过**的参考文本。只有 normal 组
-计入 AC-7 的均值（≤5%）；其它组只分组统计，不拉高或拉低主指标。手写不在
-这个标注集里——它超出「印刷体清晰截图」的适用范围。
-
-参考文本必须与 OCR 独立产生：拿 OCR 自己的输出当参考会自证，CER 虚低到接近 0，
-数字没有意义。校对规范见 tests/fixtures/ocr/README.md（仓库只留方法，不放图）。
-
-用法：python3 tools/ocr_cer.py [--fixtures PATH] [--json]
-
-标注集缺失或不足 20 张时脚本明确报错退出，不产出「看着像那么回事」的数字。
-"""
+"""Measure OCR character error rates against reference text."""
 
 from __future__ import annotations
 
@@ -40,7 +20,7 @@ MAX_SINGLE_CER = 0.12
 
 
 def edit_distance(ref: str, hyp: str) -> int:
-    """字符级 Levenshtein 距离。两行滚动数组，O(len(ref) * len(hyp))。"""
+    """Compute character-level Levenshtein distance using two rows."""
     if ref == hyp:
         return 0
     if not ref:
@@ -52,16 +32,16 @@ def edit_distance(ref: str, hyp: str) -> int:
         cur = [i] + [0] * len(hyp)
         for j, hc in enumerate(hyp, 1):
             cur[j] = min(
-                prev[j] + 1,       # 删除
-                cur[j - 1] + 1,    # 插入
-                prev[j - 1] + (rc != hc),  # 替换
+                prev[j] + 1,
+                cur[j - 1] + 1,
+                prev[j - 1] + (rc != hc),
             )
         prev = cur
     return prev[-1]
 
 
 def cer(ref: str, hyp: str) -> float:
-    """字符错误率 = 编辑距离 / 参考字符数。参考为空时按「识别出了内容」判 1.0。"""
+    """Divide edit distance by reference length, accounting for empty references."""
     ref = (ref or "").strip()
     hyp = (hyp or "").strip()
     if not ref:
@@ -70,7 +50,7 @@ def cer(ref: str, hyp: str) -> float:
 
 
 def load_samples(root: Path) -> tuple[dict[str, list[tuple[str, str]]], list[str]]:
-    """按组读 (图片, 参考文本) 对，返回 (样本, 问题列表)。"""
+    """Load image and reference-text pairs and report malformed samples."""
     samples: dict[str, list[tuple[str, str]]] = {g: [] for g in GROUPS}
     problems: list[str] = []
     if not root.exists():

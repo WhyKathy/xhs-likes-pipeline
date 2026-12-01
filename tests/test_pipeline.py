@@ -17,10 +17,10 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from tests import tmpdir  # noqa: E402
 from service import detail, downloader, ocr, pacing, store  # noqa: E402
-from service.browser import BrowserFetch, _profile_lock  # noqa: E402
+from service.browser import BrowserFetch, profile_lock  # noqa: E402
 from service.config import Config  # noqa: E402
 from service.queue import Queue  # noqa: E402
-from service.worker import Pipeline, WorkerThread, session_stop_notice, token_of  # noqa: E402
+from service.worker import Pipeline, WorkerThread, session_stop_notice  # noqa: E402
 
 class WorkerShutdownTest(unittest.TestCase):
     def test_worker_can_be_joined(self):
@@ -42,7 +42,7 @@ class WorkerShutdownTest(unittest.TestCase):
         q = Queue(cfg.queue_db)
         nid = "a" * 24
         q.enqueue(nid, f"https://www.xiaohongshu.com/explore/{nid}?xsec_token=T")
-        fetcher = BrowserFetch(cfg.data_dir / "browser-profile", lambda _: None)
+        fetcher = BrowserFetch(cfg.browser_profile, lambda _: None)
         pipe = Pipeline(cfg, q, enable_llm=False, enable_ocr=False)
         blocked = threading.Event()
         closed = threading.Event()
@@ -65,7 +65,7 @@ class WorkerShutdownTest(unittest.TestCase):
                 mock.patch.object(fetcher, "close", side_effect=close), \
                 mock.patch.object(pipe, "process", return_value={"status": "ok"}):
             try:
-                with _profile_lock(fetcher.profile_dir) as available:
+                with profile_lock(fetcher.profile_dir) as available:
                     self.assertTrue(available)
                     worker.start()
                     self.assertTrue(blocked.wait(2))
@@ -78,7 +78,7 @@ class WorkerShutdownTest(unittest.TestCase):
                     worker.join(2)
         self.assertTrue(closing_threads)
         self.assertEqual(set(closing_threads), {worker.name})
-        with _profile_lock(fetcher.profile_dir) as available:
+        with profile_lock(fetcher.profile_dir) as available:
             self.assertTrue(available)
 
 
@@ -407,9 +407,9 @@ class TestComments(PipeCase):
 
 class TestTokenHelpers(unittest.TestCase):
     def test_token_of(self):
-        self.assertEqual(token_of(url_for(IMG_ID, "T1")), "T1")
-        self.assertEqual(token_of("https://x/explore/abc"), "")
-        self.assertEqual(token_of("not a url"), "")
+        self.assertEqual(detail.token_of(url_for(IMG_ID, "T1")), "T1")
+        self.assertEqual(detail.token_of("https://x/explore/abc"), "")
+        self.assertEqual(detail.token_of("not a url"), "")
 
 
 class TestMediaChannel(unittest.TestCase):

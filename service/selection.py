@@ -1,11 +1,4 @@
-"""勾选清单：哪些大类要汇总进知识库。
-
-清单是 `data/derived/selection.csv`，一行一个大类，`入库` 列填「是」。
-程序只认「是」，填「否」和留空都不进库——这条规则只写一处，别的模块
-一律问 `selected()`，不要各自判断字符串。
-
-选择是需求而不是配置：谁入库该由人决定，代码只负责读写清单和照单执行。
-"""
+"""Read, update and prompt for selected archive categories."""
 
 from __future__ import annotations
 
@@ -13,7 +6,6 @@ import csv
 import json
 from pathlib import Path
 
-# 清单的列只有这一处定义：kb_build 生成时写同一套，select 改写时不会丢列。
 COLUMNS = ["大类", "条数", "正文KB", "主题数", "样例", "入库", "目标目录"]
 YES = "是"
 NO = "否"
@@ -23,7 +15,7 @@ _NO_WORDS = {"否", "n", "no", "0", "false", "×", "x"}
 
 
 def load(path: Path) -> list[dict[str, str]]:
-    """读清单。文件不存在返回空表，由调用方决定是重建还是报错。"""
+    """Read the selection CSV, returning an empty list if it does not exist."""
     p = Path(path)
     if not p.exists():
         return []
@@ -36,7 +28,7 @@ def load(path: Path) -> list[dict[str, str]]:
 
 
 def save(path: Path, rows: list[dict[str, str]]) -> None:
-    """写清单。固定 utf-8-sig：Excel / Numbers 打开中文不乱码。"""
+    """Write the selection CSV with a UTF-8 BOM for spreadsheet readers."""
     p = Path(path)
     p.parent.mkdir(parents=True, exist_ok=True)
     tmp = p.with_suffix(".tmp")
@@ -62,7 +54,7 @@ def _load_plan(plan_path: Path) -> dict:
 
 
 def _plan_topics(plan: dict) -> dict[str, list[str]]:
-    """从汇总计划里取「大类 → 主题列表」，用来补清单的行与主题数。"""
+    """Group planned topics by category."""
     out: dict[str, list[str]] = {}
     for pack in plan.get("packs", []):
         tps = out.setdefault(pack["category"], [])
@@ -72,7 +64,7 @@ def _plan_topics(plan: dict) -> dict[str, list[str]]:
 
 
 def _plan_counts(plan: dict) -> dict[str, int]:
-    """按计划统计每个大类参与汇总的条数（分片会重复列出同一主题的条目，去重）。"""
+    """Count unique source notes per category across all packs."""
     seen: dict[str, set[str]] = {}
     for pack in plan.get("packs", []):
         seen.setdefault(pack["category"], set()).update(pack["notes"])
@@ -80,11 +72,7 @@ def _plan_counts(plan: dict) -> dict[str, int]:
 
 
 def refresh(rows: list[dict[str, str]], plan_path: Path) -> tuple[list[dict[str, str]], list[str]]:
-    """按计划补齐缺失的大类、更新主题数与目标目录，保留已有的「入库」值。
-
-    计划里新出现的大类默认不选：新增内容该由人再确认一次，不能因为跑了一次
-    plan 就悄悄进库。返回 (rows, 新增的大类名)。
-    """
+    """Refresh the planned rows while preserving existing selection values."""
     plan = _load_plan(plan_path)
     topics = _plan_topics(plan)
     if not topics:
@@ -110,17 +98,14 @@ def refresh(rows: list[dict[str, str]], plan_path: Path) -> tuple[list[dict[str,
 
 
 def apply_choice(rows: list[dict[str, str]], cats: set[str], chosen: bool) -> None:
-    """把指定大类标成是/否。chosen=False 时其余不动。"""
+    """Set the selection for the given categories."""
     for r in rows:
         if (r.get("大类") or "").strip() in cats:
             r["入库"] = YES if chosen else NO
 
 
 def parse_answer(text: str) -> bool | None:
-    """把一次输入翻成三态：True 选、False 不选、None 看不懂。
-
-    空输入不归这里管：`run_interactive` 把回车当「取默认值」先行处理。
-    """
+    """Return the selected boolean or None for invalid input."""
     t = (text or "").strip().lower()
     if t in _YES_WORDS:
         return True
@@ -130,17 +115,12 @@ def parse_answer(text: str) -> bool | None:
 
 
 def prompt_hint(default: bool) -> str:
-    """按惯例把默认值写在方括号里：大写那个就是回车的结果。"""
+    """Mark the default answer with a capital letter."""
     return "[Y/n]" if default else "[y/N]"
 
 
 def run_interactive(rows: list[dict[str, str]], ask=input) -> list[dict[str, str]]:
-    """逐行问，回车取方括号里大写的那个；q 随时退出，已答的保留。
-
-    提示只用 `[Y/n]` / `[y/N]`，不再写中文——这是 `apt`、`pip uninstall`、
-    `gh` 一类命令的通行写法，一眼能看出回车会得到什么。中文「是」「否」
-    仍然认，只是不出现在提示里。
-    """
+    """Prompt for each row, preserving completed answers on early exit."""
     for i, r in enumerate(rows, 1):
         cat = (r.get("大类") or "").strip()
         if not cat:
