@@ -184,9 +184,10 @@ class ChatTest(unittest.TestCase):
         self.assertEqual(cm.exception.code, "subscription_sharing_usage_limit_exceeded")
 
     def test_no_model_refuses_to_pick_one(self):
-        with self.assertRaises(siwc.SIWCError) as cm:
-            siwc.chat("s", "u", "", self.state)
-        self.assertIn("PIPE_LLM_MODEL", str(cm.exception))
+        with patch.object(siwc, "access_token") as access_token:
+            with self.assertRaisesRegex(siwc.SIWCError, "PIPE_LLM_MODEL"):
+                siwc.chat("s", "u", "", self.state)
+        access_token.assert_not_called()
 
     def test_llm_dispatches_to_siwc(self):
         cfg = classifier.LLMConfig(mode="chatgpt", state_dir=self.state, model="gpt-6.2-sol")
@@ -442,7 +443,8 @@ class LoginTest(unittest.TestCase):
                 order.append("server")
 
             def handle_request(self):
-                pending = siwc.load_pending(state_dir)
+                state = urllib.parse.parse_qs(urllib.parse.urlparse(url_holder[0]).query)["state"][0]
+                pending = siwc.load_pending(state_dir, state)
                 if not (pending.get("verifier") and pending.get("nonce")):
                     raise AssertionError("回调前没保存 PKCE 状态")
                 query = urllib.parse.parse_qs(urllib.parse.urlparse(url_holder[0]).query)
@@ -472,7 +474,7 @@ class LoginTest(unittest.TestCase):
 
         self.assertEqual(order, ["server", "browser"])
         self.assertTrue(st["logged_in"])
-        self.assertFalse(siwc.load_pending(self.state))
+        self.assertFalse(list(self.state.glob("chatgpt_login_pending*.json")))
 
     def test_login_saves_pending_verifier(self):
         """发起授权时把 PKCE 状态落盘，端口没接住也能补完。"""
@@ -514,12 +516,12 @@ class LoginTest(unittest.TestCase):
                 except siwc.SIWCError:
                     pass
 
-        pending = siwc.load_pending(self.state)
+        state = urllib.parse.parse_qs(urllib.parse.urlparse(url_holder[0]).query)["state"][0]
+        pending = siwc.load_pending(self.state, state)
         self.assertTrue(pending.get("verifier"))
-        self.assertTrue(pending.get("state"))
         self.assertTrue(pending.get("redirect", "").startswith("http://127.0.0.1:"))
-        self.assertEqual(pending["state"],
-                         urllib.parse.parse_qs(urllib.parse.urlparse(url_holder[0]).query)["state"][0])
+        self.assertEqual(pending["state"], state)
+        self.assertEqual(len(list(self.state.glob("chatgpt_login_pending*.json"))), 1)
 
     def test_login_from_callback_completes_after_process_exit(self):
         """进程退出、端口没接住后，贴回浏览器地址栏 URL 仍能换出 token。"""
@@ -544,7 +546,7 @@ class LoginTest(unittest.TestCase):
         self.assertEqual(seen["token_body"]["code"], ["C"])
         self.assertEqual(siwc.load_creds(self.state)["client_id"], "oaiapp_x")
         # 成功后 pending 清掉，不能重复用同一个 code
-        self.assertFalse(siwc.load_pending(self.state))
+        self.assertFalse(list(self.state.glob("chatgpt_login_pending*.json")))
 
     def test_pending_is_scoped_by_state_not_overwritten(self):
         """两条授权链接各自保存 verifier；A 的回调只能用 A 的 verifier。"""

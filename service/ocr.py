@@ -1,15 +1,4 @@
-"""OCR 适配层。
-
-两个后端，按可用性自动选：
-
-- **macOS Vision**（`ocrmac`）：系统自带引擎，不用下载模型，Apple Silicon 原生，
-  中文识别质量好。默认首选。
-- **PaddleOCR**：跨平台兜底。依赖重、首次要拉模型，在 M 系列上装不上的情况不少。
-
-两个都装不上时整条链路仍然要跑通，只是不生成 ocr_text.md、`pipeline_version`
-记 `ocr=none`，不把条目打成 partial——OCR 缺失是环境问题，不是这篇笔记的问题。
-把它写成一装不上就崩，会让一个"采集工具"变成"OCR 环境配置练习"。
-"""
+"""Select an optional OCR backend and normalize its outputs."""
 
 from __future__ import annotations
 
@@ -22,7 +11,6 @@ _engine = None
 _init_error: str | None = None
 _initialized = False
 
-# 中文优先。Vision 的语言标识要写全称，'zh-Hans' 是简体。
 _VISION_LANGS = ["zh-Hans", "en-US"]
 
 
@@ -43,7 +31,7 @@ def _paddle_available() -> bool:
 
 
 def backend() -> str:
-    """当前实际使用的后端名。写进 pipeline_version，日后能分辨数据出自哪套引擎。"""
+    """Return the backend identifier stored in note metadata."""
     if _vision_available():
         return "vision"
     if _paddle_available():
@@ -52,7 +40,7 @@ def backend() -> str:
 
 
 def status() -> tuple[bool, str]:
-    """返回 (可用, 说明)。用于启动日志和 meta 里的 pipeline_version 备注。"""
+    """Report OCR availability and a display message."""
     if _vision_available():
         return True, "macOS Vision (ocrmac)"
     if _paddle_available():
@@ -63,17 +51,14 @@ def status() -> tuple[bool, str]:
 
 
 def _run_each(paths: list[Path], recognize) -> tuple[list[tuple[str, str]], str]:
-    """逐张识别。单张失败不影响其它张，失败的那张留空串占位。
-
-    两个后端的差异只在 recognize 一个函数里，外壳完全一样，所以合在这里。
-    """
+    """Keep result positions aligned with input images even when one image fails."""
     out: list[tuple[str, str]] = []
     errors: list[str] = []
     for p in paths:
         p = Path(p)
         try:
             out.append((p.name, recognize(p)))
-        except Exception as e:  # 单张失败不影响其它张
+        except Exception as e:
             errors.append(f"{p.name}: {str(e)[:80]}")
             out.append((p.name, ""))
     note = "" if not errors else "部分图片 OCR 失败: " + "; ".join(errors[:3])
@@ -84,8 +69,7 @@ def _run_vision(paths: list[Path]) -> tuple[list[tuple[str, str]], str]:
     from ocrmac import ocrmac
 
     def recognize(p: Path) -> str:
-        # Vision 自己按阅读顺序返回，不再按 bbox 的 y 重排——
-        # 分栏排版下那样做会把左右两列串成一行。
+        # Keep Vision reading order, including in multi-column images.
         res = ocrmac.OCR(str(p), language_preference=_VISION_LANGS).recognize()
         return "\n".join(t.strip() for t, _conf, _box in res if t and t.strip())
 
@@ -101,21 +85,16 @@ def _get_paddle():
         try:
             from paddleocr import PaddleOCR
 
-            # use_angle_cls 打开：小红书截图里有相当比例是倾斜拍摄
             _engine = PaddleOCR(use_angle_cls=True, lang="ch", show_log=False)
             return _engine
-        except Exception as e:  # 模型下载失败、依赖冲突等，都只降级不抛
+        except Exception as e:
             _init_error = str(e)[:200]
             _engine = None
             return None
 
 
 def _lines_of(result) -> str:
-    """把 PaddleOCR 的返回结构摊平成文本。
-
-    不同版本返回格式不同（2.x 是 [[box, (text, score)], ...] 的嵌套列表，
-    3.x 变成 dict/对象），这里全部兼容，只取文本部分。
-    """
+    """Flatten the supported PaddleOCR result formats into text lines."""
     texts: list[str] = []
 
     def walk(node):
@@ -125,7 +104,7 @@ def _lines_of(result) -> str:
             texts.append(node)
             return
         if isinstance(node, (list, tuple)):
-            # [box, (text, score)] 这种二元组：第二项是 (str, float)
+            # PaddleOCR detection item: [coordinates, (text, score)].
             if (
                 len(node) == 2
                 and isinstance(node[1], (list, tuple))
@@ -151,7 +130,6 @@ def _lines_of(result) -> str:
                     walk(v)
 
     walk(result)
-    # 去重但保序：同一行被多模型重复识别的情况确实存在
     seen, out = set(), []
     for t in texts:
         t = t.strip()
@@ -169,11 +147,7 @@ def _run_paddle(paths: list[Path]) -> tuple[list[tuple[str, str]], str]:
 
 
 def run(paths: list[Path]) -> tuple[list[tuple[str, str]], str]:
-    """对一批图片做 OCR。
-
-    返回 ([(文件名, 文本)], 说明)。说明是给人看的失败摘要：整体没跑成（缺依赖/
-    初始化失败）时带原因，单张失败时带前几条原因。调用方据此决定要不要记 partial。
-    """
+    """Recognize text in a list of images."""
     ok, why = status()
     if not ok:
         return [], why

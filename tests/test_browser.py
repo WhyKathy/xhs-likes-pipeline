@@ -17,7 +17,10 @@ from unittest import mock
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from service import browser as browser_mod  # noqa: E402
-from service.browser import BrowserFetch, Capturer, classify_guard, harvest, source_url  # noqa: E402
+from service.browser import BrowserFetch, classify_guard  # noqa: E402
+from service.capture import Capturer, IngestClient, harvest
+from service.detail import build_url  # noqa: E402
+from service.config import Config  # noqa: E402
 from tests import tmpdir  # noqa: E402
 
 IMG_ID = "65f0a1c2d3e4f5a6b7c8d9e0"
@@ -61,19 +64,51 @@ class TestHarvest(unittest.TestCase):
 
 class TestCaptureDelivery(unittest.TestCase):
     def test_capture_only_opens_chrome_once_the_profile_is_free(self):
-        capture = Capturer(browser_mod.Config(Path(tmpdir())), lambda _: None)
-        with mock.patch.object(browser_mod.IngestClient, "discover", return_value=True), \
+        capture = Capturer(Config(Path(tmpdir())), lambda _: None)
+        with mock.patch.object(IngestClient, "discover", return_value=True), \
                 mock.patch.object(capture, "_run_browser", return_value=0) as run_browser:
             self.assertEqual(capture.run(), 0)
-            with browser_mod._profile_lock(capture.profile_dir) as available:
+            with browser_mod.profile_lock(capture.profile_dir) as available:
                 self.assertTrue(available)
                 self.assertEqual(capture.run(), 1)
                 run_browser.assert_called_once()
             self.assertEqual(capture.run(), 0)
             self.assertEqual(run_browser.call_count, 2)
 
+    def test_account_notice_stops_capture_before_scroll_or_ingest(self):
+        capture = Capturer(Config(Path(tmpdir())), lambda _: None, max_rounds=1)
+        page = mock.Mock()
+        page.is_closed.return_value = False
+        page.url = "https://www.xiaohongshu.com/explore"
+        page.evaluate.return_value = "账号异常提醒"
+        cdp = mock.Mock()
+        with self.assertRaises(browser_mod.detail.SiteRestricted):
+            capture._scroll_loop(page, cdp)
+        page.mouse.wheel.assert_not_called()
+        cdp.send.assert_not_called()
+
+    def test_429_from_likes_endpoint_stops_before_scroll_or_ingest(self):
+        capture = Capturer(Config(Path(tmpdir())), lambda _: None, max_rounds=1)
+        capture.client = mock.Mock()
+        capture._on_response({
+            "type": "XHR",
+            "response": {
+                "url": "https://edith.xiaohongshu.com/api/sns/web/v1/note/like/page",
+                "status": 429,
+            },
+        })
+        page = mock.Mock()
+        page.is_closed.return_value = False
+        cdp = mock.Mock()
+        with self.assertRaisesRegex(browser_mod.detail.SiteRestricted, "429"):
+            capture._scroll_loop(page, cdp)
+        with self.assertRaisesRegex(browser_mod.detail.SiteRestricted, "429"):
+            capture._drain(cdp)
+        page.mouse.wheel.assert_not_called()
+        capture.client.send.assert_not_called()
+
     def test_only_likes_are_retried_until_acknowledged(self):
-        cfg = browser_mod.Config(Path(tmpdir()))
+        cfg = Config(Path(tmpdir()))
         capture = Capturer(cfg, lambda _: None, max_rounds=0)
         capture.client = mock.Mock()
         capture.client.send.side_effect = [
@@ -101,7 +136,7 @@ class TestCaptureDelivery(unittest.TestCase):
 
 class TestSourceUrl(unittest.TestCase):
     def test_has_token_and_source(self):
-        u = source_url(IMG_ID, "A B")
+        u = build_url(IMG_ID, "A B")
         self.assertIn(f"/explore/{IMG_ID}", u)
         self.assertIn("xsec_token=A%20B", u)  # token 里可能有 + / =，必须编码
         self.assertIn("xsec_source=pc_user", u)
@@ -145,7 +180,7 @@ class TestClassifyGuard(unittest.TestCase):
         self.assertIn("拖动滑块", why)
 
     def test_normal_note_page_is_ok(self):
-        u = source_url(IMG_ID, "TOK")
+        u = build_url(IMG_ID, "TOK")
         self.assertEqual(classify_guard(u)[0], "ok")
 
 

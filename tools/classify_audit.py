@@ -1,22 +1,4 @@
-"""分类建议可用率抽检（AC-8）。
-
-两个子命令：
-
-  sample  从已复核素材里按固定种子随机抽 N 篇，生成待判定清单
-  report  读人填完判定的清单，统计可用率与 low 占比
-
-口径固定为三档（判定人只填其中一个）：
-
-  adopt    可直接采纳 —— 建议的大类无需改动即可用
-  rename   需改名     —— 方向对但要改成更具体的类
-  unusable 不可用     —— 类错了，不能用
-
-可用率 = adopt / 已判定数（AC-8 要求 ≥ 60%）；low 占比只记录，不参与判定。
-抽样可复现：按 note_id 排序后用固定 seed 抽，同一份数据 + 同一种子结果一致。
-
-判定记录写在 data/audit/classify_sample.json 的 verdict 字段里——这是人工
-劳动产物，脚本不预填、不推断、不伪造。数据目录私有，不随仓库分发。
-"""
+"""Sample existing classification suggestions for manual review."""
 
 from __future__ import annotations
 
@@ -38,11 +20,7 @@ VERDICTS = ("adopt", "rename", "unusable")
 
 
 def eligible(raw_dir: Path, include_pending: bool = False) -> list[dict]:
-    """有分类建议的素材，按 note_id 排序保证抽样可复现。
-
-    默认只抽已复核的（原口径）。LLM 批量补跑后人工复核尚未做时用
-    --include-pending 抽建议本身，把「建议准不准」与「人复核了没」分开测。
-    """
+    """Return notes with suggestions in stable order for reproducible sampling."""
     out = []
     for d in sorted(raw_dir.glob("note_*")):
         meta = store.read_meta(raw_dir, d.name[len("note_"):])
@@ -57,7 +35,7 @@ def eligible(raw_dir: Path, include_pending: bool = False) -> list[dict]:
             "suggested": meta["system_suggest_category"],
             "confidence": meta.get("system_suggest_confidence", "low"),
             "human_final": meta.get("human_final_category", ""),
-            "verdict": "",  # 人工填
+            "verdict": "",
         })
     return out
 

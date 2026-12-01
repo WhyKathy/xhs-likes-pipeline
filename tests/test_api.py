@@ -77,11 +77,16 @@ class TestPing(ApiCase):
         code, body = self.req("/ping", token=None)
         self.assertEqual(code, 200)
         self.assertEqual(body["app"], "xhs-likes-pipeline")
-        self.assertEqual(body["token"], TOKEN)
+        self.assertNotIn("token", body)
+        self.assertNotIn("data_dir", body)
 
     def test_unknown_path_404(self):
         code, _ = self.req("/nope")
         self.assertEqual(code, 404)
+
+    def test_json_body_must_be_an_object(self):
+        code, _ = self.req("/v1/ingest", [])
+        self.assertEqual(code, 400)
 
 
 class TestAuth(ApiCase):

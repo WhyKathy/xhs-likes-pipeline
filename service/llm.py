@@ -1,14 +1,4 @@
-"""LLM 调用：全项目唯一发请求的地方。
-
-两种模式，调用方不必知道区别：
-- **api**：自配兼容 OpenAI 的端点 + key
-- **chatgpt**：官方会员 OAuth，走 `siwc`（见 service/siwc.py）
-
-为什么单列一个模块：原先分类与写稿各持一份客户端，一次「补 chatgpt 支持」只改了
-写稿那份。分类那份在 chatgpt 模式下把请求发往空 base_url——`Request` 构造时
-URL 没有 scheme，直接抛 ValueError——而它的 docstring 还写着「任何失败都不抛
-异常」。两条路径各自演化是这类 bug 的固定来源，所以发请求只留一处。
-"""
+"""Dispatch model requests to the configured provider."""
 
 from __future__ import annotations
 
@@ -24,7 +14,7 @@ if TYPE_CHECKING:
 
 
 class LLMError(RuntimeError):
-    """配置缺失或调用失败，调用方据此决定退出码。"""
+    """Invalid model configuration or a failed request."""
 
 
 def chat(
@@ -35,11 +25,7 @@ def chat(
     max_tokens: int = 8192,
     timeout: float = 180.0,
 ) -> str:
-    """调一次 chat/completions，返回 content 文本。
-
-    失败一律抛 LLMError，异常文本里不带 key。大素材 + 长输出，默认超时给得宽松；
-    分类这种短输出自己传小 timeout 与 max_tokens。
-    """
+    """Send one model request and return the response text."""
     if not cfg.configured:
         if cfg.mode == "chatgpt":
             raise LLMError("chatgpt 模式还没登录：先跑 python3 -m service llm login")

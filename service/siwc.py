@@ -1,10 +1,4 @@
-"""Sign in with ChatGPT：OAuth 登录与 Responses API 调用。
-
-只访问 OpenAI 官方端点，不碰小红书登录态。零第三方依赖：PKCE 用 secrets/hashlib，
-loopback 回调用 http.server，SSE 用 urllib 按行读。
-
-凭据只存本机的 state_dir/chatgpt_auth.json（0600），不进仓库、不进日志。
-"""
+"""Maintain ChatGPT OAuth credentials and stream model responses."""
 
 from __future__ import annotations
 
@@ -12,6 +6,7 @@ import base64
 import hashlib
 import http.server
 import json
+import re
 import secrets
 import sys
 import time
@@ -35,7 +30,7 @@ PLAN_SCOPE = "chatgpt.tokens.use.direct"
 AGENT_NAME = "xhs-likes-pipeline"
 DYNAMIC_CLIENT = "dynamic_agent_client"
 CRED_FILE = "chatgpt_auth.json"
-PENDING_FILE = "chatgpt_login_pending.json"
+PENDING_STATE = re.compile(r"[A-Za-z0-9_-]{1,128}")
 
 USAGE_ERRORS = {
     "subscription_sharing_usage_limit_exceeded",
@@ -49,14 +44,11 @@ MAX_TEXT = 16 * 1024 * 1024
 
 
 class SIWCError(RuntimeError):
-    """登录、刷新或推理失败；message 已脱敏，可直接显示给用户。"""
+    """An authentication or model error safe to display."""
 
     def __init__(self, message: str, code: str = "") -> None:
         super().__init__(message)
         self.code = code
-
-
-# ---------------------------------------------------------------- 凭据
 
 
 def cred_path(state_dir: Path) -> Path:
@@ -93,10 +85,10 @@ def _credential_lock(state_dir: Path):
         raise SIWCError("无法访问本地 ChatGPT 凭据，请检查状态目录权限") from None
 
 
-def _pending_path(state_dir: Path, state: str = "") -> Path:
-    """按 state 分文件存：每条授权链接的 verifier 独立保留，不会被后一次覆盖。"""
-    name = f"{Path(PENDING_FILE).stem}_{state}.json" if state else PENDING_FILE
-    return Path(state_dir) / name
+def _pending_path(state_dir: Path, state: str) -> Path | None:
+    if not isinstance(state, str) or not PENDING_STATE.fullmatch(state):
+        return None
+    return Path(state_dir) / f"chatgpt_login_pending_{state}.json"
 
 
 def _atomic_write(path: Path, data: dict) -> None:
@@ -104,56 +96,37 @@ def _atomic_write(path: Path, data: dict) -> None:
 
 
 def save_creds(state_dir: Path, data: dict) -> None:
-    """写凭据；凭据不进日志。"""
+    """Write the credential record to its private state file."""
     _atomic_write(cred_path(state_dir), data)
 
 
 def save_pending(state_dir: Path, data: dict) -> None:
-    """授权中途状态（含 PKCE verifier），0600 原子写。
-
-    verifier 只存在发起授权的进程内存里，进程一退出 code 就作废。落盘后
-    即使本地回调端口没接住，也能用 llm login --callback-url 补完这一次。
-    按 state 单独留一份，避免用户点到旧标签页时 verifier 已被新登录冲掉。
-    """
-    _atomic_write(_pending_path(state_dir), data)
-    state = (data.get("state") or "").strip()
-    if state:
-        _atomic_write(_pending_path(state_dir, state), data)
+    """Store the verifier alongside its matching authorization state."""
+    path = _pending_path(state_dir, data.get("state", ""))
+    if path is None:
+        raise SIWCError("授权状态格式无效")
+    _atomic_write(path, data)
 
 
-def load_pending(state_dir: Path, state: str = "") -> dict:
-    state = (state or "").strip()
+def load_pending(state_dir: Path, state: str) -> dict:
     path = _pending_path(state_dir, state)
-    if not path.exists():
+    if path is None:
         return {}
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError):
         return {}
-    return data if isinstance(data, dict) else {}
+    return data if isinstance(data, dict) and data.get("state") == state else {}
 
 
-def clear_pending(state_dir: Path, state: str = "") -> None:
-    """清掉本次授权的 pending；按 state 清理，不误删别的授权。"""
-    state = (state or "").strip()
-    paths = [_pending_path(state_dir, state)] if state else [_pending_path(state_dir)]
-    default = _pending_path(state_dir)
-    if state and default not in paths:
-        try:
-            data = json.loads(default.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
-            data = {}
-        if not data or data.get("state") == state:
-            paths.append(default)
-    for path in paths:
-        try:
-            path.unlink()
-        except FileNotFoundError:
-            pass
+def clear_pending(state_dir: Path, state: str) -> None:
+    path = _pending_path(state_dir, state)
+    if path is not None:
+        path.unlink(missing_ok=True)
 
 
 def status(state_dir: Path) -> dict:
-    """只报状态，不返回任何 token 值。"""
+    """Report login state without returning credentials."""
     c = load_creds(state_dir)
     scopes = set(c.get("scopes") or [])
     model = (c.get("model") or "").strip()
@@ -191,11 +164,8 @@ def _pkce() -> tuple[str, str]:
     return verifier, challenge
 
 
-# ---------------------------------------------------------------- HTTP helpers
-
-
 def _raise_http_error(e: urllib.error.HTTPError) -> None:
-    """把 HTTP 错误归类成用户能行动的话，不带响应体原文（可能含提交内容）。"""
+    """Report an actionable HTTP error without exposing the response body."""
     try:
         obj = json.loads(e.read().decode("utf-8", "replace"))
     except (json.JSONDecodeError, OSError):
@@ -261,9 +231,6 @@ def _post_form(url: str, fields: dict, timeout: float = 30.0) -> dict:
     )
 
 
-# ---------------------------------------------------------------- 登录
-
-
 class _Callback(http.server.BaseHTTPRequestHandler):
     result: dict = {}
 
@@ -272,9 +239,7 @@ class _Callback(http.server.BaseHTTPRequestHandler):
         if parsed.path != "/auth/callback":
             self.send_error(404)
             return
-        # 必须写类属性：login() 的等待循环读的是 _Callback.result。
-        # 写成 self.result 只会落到 handler 实例上，回调看起来成功，主循环
-        # 却永远等不到结果，最后只能超时。
+        # The login loop reads the callback result from the handler class.
         type(self).result = dict(urllib.parse.parse_qsl(parsed.query, keep_blank_values=True))
         self.send_response(200)
         self.send_header("Content-Type", "text/html; charset=utf-8")
@@ -282,11 +247,11 @@ class _Callback(http.server.BaseHTTPRequestHandler):
         self.wfile.write("登录完成，可以关掉这个页面回到终端。".encode("utf-8"))
 
     def log_message(self, *args) -> None:
-        pass  # 回调 URL 带 code，绝不写日志
+        pass  # OAuth callback URLs contain credentials and must stay out of logs.
 
 
 def _exchange_code(state_dir: Path, result: dict, pending: dict) -> dict:
-    """用回调参数 + 落盘的 PKCE 状态换 token。回调自动收到和手动贴 URL 都走这里。"""
+    """Exchange a callback code using its saved PKCE verifier."""
     if not pending:
         raise SIWCError("回调 state 不匹配或授权状态不在本机，已丢弃这次授权")
     state = pending.get("state") or ""
@@ -308,8 +273,8 @@ def _exchange_code(state_dir: Path, result: dict, pending: dict) -> dict:
     new_client = (result.get("client_id") or "").strip()
     if issued and new_client and new_client != issued:
         raise SIWCError("回调返回的 client_id 与已保存的不一致，已丢弃")
-    # dynamic_agent_client 只是首次注册入口，官方明确要求用它换不到 token。
-    # 新注册从回调里取 issued client_id；再授权回调可能省略，用本机保存的。
+    # Use the client ID issued at registration for token exchange.
+    # A repeated authorization may reuse the previously issued client ID.
     client_id = issued or new_client
     if not client_id or client_id == DYNAMIC_CLIENT:
         raise SIWCError(
@@ -349,12 +314,12 @@ def _exchange_code(state_dir: Path, result: dict, pending: dict) -> dict:
 
 
 def login_from_callback(state_dir: Path, callback_url: str) -> dict:
-    """本地端口没接住回调时的兜底：把浏览器地址栏的 URL 贴回来换 token。"""
+    """Complete login from a URL pasted from the browser."""
     parsed = urllib.parse.urlparse(callback_url.strip())
     if parsed.path != "/auth/callback":
         raise SIWCError("这不是授权回调地址，应以 /auth/callback 开头且带 code 参数")
     result = dict(urllib.parse.parse_qsl(parsed.query, keep_blank_values=True))
-    # 用回调里的 state 精确找那次授权的 verifier，避免点到旧标签页时用错密钥。
+    # Resolve the verifier by state to support overlapping login attempts.
     pending = load_pending(state_dir, result.get("state", ""))
     if not pending:
         raise SIWCError(
@@ -366,14 +331,7 @@ def login_from_callback(state_dir: Path, callback_url: str) -> dict:
 
 def login(state_dir: Path, *, open_browser: bool = True,
           wait: bool = True, timeout: float = 300.0, ask=None) -> dict | None:
-    """OAuth 动态注册 + PKCE + loopback 回调。
-
-    wait=True（默认）：先在本进程启动 127.0.0.1 回调监听，再打开浏览器，
-    授权完成后直接换 token。只占一个前台命令，不开后台任务。
-
-    wait=False：只生成授权地址并落盘状态后立即返回 None。这个模式没有监听，
-    浏览器跳回会显示「无法访问」，需要用 login_from_callback() 贴回地址。
-    """
+    """Start OAuth with PKCE and a loopback callback listener."""
     with _credential_lock(state_dir):
         creds = load_creds(state_dir)
         host = _ensure_host_id(creds)
@@ -386,7 +344,7 @@ def login(state_dir: Path, *, open_browser: bool = True,
 
     say = ask or (lambda text: print(text, file=sys.stderr, flush=True))
     if wait:
-        # 官方要求先起 listener 再开浏览器；否则回调必然 ERR_CONNECTION_REFUSED。
+        # Start the listener before opening the browser.
         server = http.server.HTTPServer(("127.0.0.1", 0), _Callback)
         _Callback.result = {}
         port = server.server_address[1]
@@ -397,7 +355,7 @@ def login(state_dir: Path, *, open_browser: bool = True,
         server = None
         redirect = "http://127.0.0.1:1455/auth/callback"
 
-    # 授权状态先落盘：进程退出、端口没接住时，仍能用 --callback-url 补完。
+    # Persist PKCE state so a pasted callback can complete login after restart.
     save_pending(state_dir, {
         "state": state,
         "nonce": nonce,
@@ -443,7 +401,7 @@ def login(state_dir: Path, *, open_browser: bool = True,
         return None
 
     say("超时或没跳回时，也可以把浏览器地址栏的完整地址贴回来补完。")
-    # 浏览器可能先请求 favicon 等非回调路径；只把 /auth/callback 算数。
+    # Ignore unrelated loopback requests, such as favicon requests.
     deadline = time.time() + timeout
     while not _Callback.result and time.time() < deadline:
         server.timeout = max(1.0, deadline - time.time())
@@ -457,9 +415,6 @@ def login(state_dir: Path, *, open_browser: bool = True,
             "运行 python3 -m service llm login --callback-url '<地址>' 补完"
         )
     return _exchange_code(state_dir, result, load_pending(state_dir, result.get("state", "")))
-
-
-# ---------------------------------------------------------------- token
 
 
 def access_token(state_dir: Path) -> str:
@@ -500,9 +455,6 @@ def access_token(state_dir: Path) -> str:
         return new_token
 
 
-# ---------------------------------------------------------------- 模型与推理
-
-
 def list_models(state_dir: Path, token: str | None = None) -> list[tuple[str, str]]:
     tok = token or access_token(state_dir)
     obj = _json_request(
@@ -524,15 +476,10 @@ def list_models(state_dir: Path, token: str | None = None) -> list[tuple[str, st
 
 def chat(system: str, user: str, model: str, state_dir: Path,
          *, timeout: float = 180.0) -> str:
-    """走官方 Responses 流式接口。成功必须读到 response.completed。"""
-    tok = access_token(state_dir)
+    """Return streamed text only after the server confirms completion."""
     if not model:
-        try:
-            available = list_models(state_dir, tok)
-        except SIWCError:
-            available = []
-        hint = ("、".join(s for s, _ in available[:5]) or "用 llm models 查看") if available else "用 llm models 查看"
-        raise SIWCError(f"chatgpt 模式需要指定账号可用模型（PIPE_LLM_MODEL），可选：{hint}")
+        raise SIWCError("chatgpt 模式需要指定 PIPE_LLM_MODEL。运行 llm models 查看可选模型。")
+    tok = access_token(state_dir)
     body = json.dumps({
         "model": model,
         "instructions": system,

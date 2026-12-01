@@ -1,13 +1,4 @@
-"""源数据库：把 raw/ 下的素材投影成可查询的结构化表。
-
-Raw files own note content and human review decisions. SQLite also retains
-automatic classification for unchanged notes without a human decision.
-
-FTS 用普通虚表（不用 external content）是有意的：external content 模式删除时
-必须回传原始字段值，一旦某行正文更新而 FTS 没同步，就留下「查得到旧文、查不到
-新文」的脏数据，且很难发现。普通虚表用 rowid 直接 DELETE，代价是正文多存一份
-（量级几 MB），换来的是同步逻辑不会错。
-"""
+"""Project original note archives into SQLite and maintain their search index."""
 
 from __future__ import annotations
 
@@ -19,8 +10,6 @@ from typing import Any, Iterator
 
 from . import store
 
-# 库只收 ok 与 partial 两种：ok 是真拿到了，partial 是正文在、附图或 OCR 缺一部分。
-# invalid 与占位页（已删除/私密）没有可查的价值，不入库——判据是 store.DONE_STATUS。
 
 SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS notes (
@@ -93,19 +82,14 @@ CREATE VIRTUAL TABLE IF NOT EXISTS notes_fts USING fts5(
 );
 """
 
-# 只读校验：先卡语句开头，再卡危险词，最后靠 mode=ro 连接兜底。
-# 三层是因为任何一层都可能被绕过，而这三层的绕过方式不重叠。
 _READONLY_HEAD = re.compile(r"(?is)^\s*(select|with)\b")
 _WRITE_WORD = re.compile(
     r"(?i)\b(insert|update|delete|drop|alter|create|attach|detach|pragma|vacuum|reindex|replace)\b"
 )
 
 
-# ---------------------------------------------------------------- 连接与建表
-
-
 def open_db(path: Path, readonly: bool = False) -> sqlite3.Connection:
-    """打开库。readonly=True 时走 SQLite 自身的只读模式，写语句会直接报错。"""
+    """Open the local SQLite library, using SQLite read-only mode for queries."""
     p = Path(path)
     if readonly:
         if not p.exists():
@@ -125,11 +109,8 @@ def ensure_schema(conn: sqlite3.Connection) -> None:
     conn.commit()
 
 
-# ---------------------------------------------------------------- 读取素材
-
-
 def _read_text(path: Path) -> str:
-    """读文本文件。缺失返回空串——视频笔记没有 ocr_text.md 是正常的。"""
+    """Read optional archived text, returning an empty string if unavailable."""
     try:
         return path.read_text(encoding="utf-8").strip()
     except FileNotFoundError:
@@ -146,21 +127,12 @@ def _as_int(v: Any) -> int:
 
 
 def topic_key_of(target: str) -> str:
-    """`"AI与大模型/面经题库.md"` → `"AI与大模型/面经题库"`。
-
-    migrate_targets 存的是 md 路径（人看得懂、带后缀），note_topics 存的是
-    主题键（不带后缀，便于和 topics 表对齐）。转换只在这一处做，避免各调用方
-    各写一遍。
-    """
+    """Derive a topic key from the relative Markdown path."""
     return target[:-3] if target.lower().endswith(".md") else target
 
 
 def iter_records(raw_dir: Path) -> Iterator[dict]:
-    """逐条读 raw/ 下的素材，产出待写库的记录。
-
-    不做过滤（invalid 也产出），由调用方决定要不要——这样统计里能看到
-    「扫了多少、排除了多少」，不会静默丢。
-    """
+    """Yield archived records, including unavailable notes for import statistics."""
     root = Path(raw_dir)
     if not root.is_dir():
         return
@@ -170,7 +142,9 @@ def iter_records(raw_dir: Path) -> Iterator[dict]:
             continue
         try:
             meta = json.loads(meta_path.read_text(encoding="utf-8"))
-        except (json.JSONDecodeError, OSError):
+        except (ValueError, OSError):
+            continue
+        if not isinstance(meta, dict):
             continue
         note_id = meta.get("note_id") or d.name[5:]
         if not store.NOTE_ID_RE.match(str(note_id)):
@@ -196,8 +170,7 @@ def iter_records(raw_dir: Path) -> Iterator[dict]:
             )
 
         status = meta.get("source_status") or "pending"
-        # 媒体缺了但 meta 说 ok：库记 partial，不写回 meta。
-        # 写回会让「采集时是完整的」这个事实消失，而那是排障要用的。
+        # Record missing files in the library without changing source metadata.
         if status == "ok" and missing:
             status = "partial"
 
@@ -236,9 +209,6 @@ def iter_records(raw_dir: Path) -> Iterator[dict]:
         }
 
 
-# ---------------------------------------------------------------- 写库
-
-
 _COLS = (
     "note_id", "title", "author", "note_type", "publish_time", "capture_time",
     "source_url", "like_count", "collect_count", "comment_count", "image_count",
@@ -250,13 +220,7 @@ _COLS = (
 
 
 def _unchanged(conn: sqlite3.Connection, rec: dict, row: sqlite3.Row | None) -> bool:
-    """比对库内现状与待写记录。全等才算没变——只看 content_hash 会漏掉
-    「媒体补齐了」「复核状态改了」「映射改了」这三种变化。
-
-    大文本也逐列比：上面的 SELECT * 已经把整行读进内存，跳过它们并不省 IO，
-    却会让重跑 OCR / 补评论之后库里的正文永远停在旧版——而 kb_build 是直读
-    库里的 raw_text / ocr_text 拼素材的，旧文本会一路流进汇总正文。
-    """
+    """Compare indexed fields and relationships, including human review state."""
     if row is None:
         return False
     for col in _COLS:
@@ -291,7 +255,7 @@ def _upsert(conn: sqlite3.Connection, rec: dict) -> None:
     )
     rowid = conn.execute("SELECT rowid FROM notes WHERE note_id = ?", (nid,)).fetchone()[0]
 
-    # FTS 用 rowid 对齐 notes，重写前先删旧行，避免同一 note 留两条索引
+    # Replace the index row using the note's stable rowid.
     conn.execute("DELETE FROM notes_fts WHERE rowid = ?", (rowid,))
     conn.execute(
         "INSERT INTO notes_fts(rowid, title, raw_text, ocr_text) VALUES (?, ?, ?, ?)",
@@ -310,7 +274,6 @@ def _upsert(conn: sqlite3.Connection, rec: dict) -> None:
     )
     conn.execute("DELETE FROM note_topics WHERE note_id = ?", (nid,))
     for tk in rec["topics"]:
-        # 单段目标（"面试题库"）也合法，别因为缺 / 就丢掉
         cat = tk.split("/", 1)[0]
         conn.execute(
             "INSERT OR IGNORE INTO topics(topic_key, category, md_path) VALUES (?, ?, ?)",
@@ -328,10 +291,7 @@ def import_notes(
     batch: int = 500,
     log=None,
 ) -> dict:
-    """把 raw/ 导入库。返回计数，调用方负责打印。
-
-    Rebuild replaces the imported rows in one transaction and retains eligible classifications.
-    """
+    """Import the current archive and report counts and exclusions."""
     conn = open_db(db_path)
     try:
         ensure_schema(conn)
@@ -382,24 +342,13 @@ def import_notes(
         conn.close()
 
 
-# ---------------------------------------------------------------- 查询
-
-
 def fts_query(keyword: str) -> str:
-    """把用户输入变成 FTS5 查询串。
-
-    不转义会炸：`agent - 面试` 里的 `-` 被当成 NOT 运算符，`"` 直接语法错。
-    用双引号包成短语，内部双引号翻倍即可。
-    """
+    """Quote user input as a literal FTS5 phrase."""
     return '"' + keyword.replace('"', '""') + '"'
 
 
 def search(conn: sqlite3.Connection, keyword: str, limit: int = 20) -> list[dict]:
-    """关键词检索。≥3 字走 FTS5，<3 字退回 LIKE。
-
-    为什么要分流：trigram 分词按三字滑窗建索引，两字查询 MATCH 返回 0 条
-    （实测，不是慢）。中文两字词很常见，只能走 LIKE 全表扫。
-    """
+    """Use trigram FTS for longer queries and LIKE for short queries."""
     kw = keyword.strip()
     if not kw:
         return []
@@ -427,7 +376,7 @@ def search(conn: sqlite3.Connection, keyword: str, limit: int = 20) -> list[dict
 
 
 def _snippet(conn: sqlite3.Connection, note_id: str, kw: str, width: int = 40) -> str:
-    """命中片段。取第一处出现，前后各留一点上下文。"""
+    """Return surrounding text for the first match."""
     row = conn.execute(
         "SELECT raw_text, ocr_text FROM notes WHERE note_id = ?", (note_id,)
     ).fetchone()
@@ -463,7 +412,7 @@ def show(conn: sqlite3.Connection, note_id: str) -> dict | None:
 
 
 def assert_readonly(sql: str) -> str:
-    """只读校验。接受单条 SELECT / WITH，其余一律拒绝。"""
+    """Accept one SELECT or WITH statement before opening the read-only database."""
     s = sql.strip().rstrip(";").strip()
     if not s:
         raise ValueError("SQL 为空")

@@ -1,24 +1,4 @@
-"""批量补分类建议：读已归档素材，调 LLM 写回 meta 的 system_suggest_* 字段。
-
-为什么单独做：806 条素材采集时没配 LLM，system_suggest_category 全空。
-分类建议是增强项，可以随时补跑，不该跟采集耦合（PRD §6.4）。
-
-用法：
-
-    python3 tools/classify_run.py --dry-run          # 只打印将处理什么，不请求、不写
-    python3 tools/classify_run.py --limit 30         # 先跑 30 篇看效果
-    python3 tools/classify_run.py                    # 全量
-
-配置（三选一，按优先级）：
-
-    PIPE_LLM_BASE_URL / PIPE_LLM_API_KEY / PIPE_LLM_MODEL   环境变量
-    data/state/config.json 的 llm 段                        本地文件
-
-没配置时明确报错退出，不写空建议、不假装成功。人工字段（human_*、
-review_status）一律不碰——LLM 只出建议，决定权在人（PRD §8.6）。
-重试与写回策略：单条失败留空 + low，记录 model_note，不中断整批；
-已写过建议的条目默认跳过（断点续跑），--force 可重跑。
-"""
+"""Fill missing classification suggestions in existing note archives."""
 
 from __future__ import annotations
 
@@ -36,7 +16,7 @@ from service import classifier, pacing, store  # noqa: E402
 
 
 def note_payload(raw_dir: Path, note_id: str, meta: dict) -> str:
-    """拼分类输入：标题 + 话题 + 正文 + OCR 文本。与采集链路用同一个 build_input。"""
+    """Use the same classification input as newly archived notes."""
     d = raw_dir / f"note_{note_id}"
     desc = ""
     for name in ("raw_text.md",):
@@ -58,7 +38,7 @@ def note_payload(raw_dir: Path, note_id: str, meta: dict) -> str:
 
 
 def eligible(raw_dir: Path, force: bool = False) -> list[str]:
-    """有正文或 OCR 文本、且（默认）还没有建议的 note_id，按 id 排序保证可复现。"""
+    """Select notes with text and, by default, no previous suggestion."""
     out = []
     for d in sorted(raw_dir.glob("note_*")):
         nid = d.name[len("note_"):]
@@ -75,7 +55,7 @@ def eligible(raw_dir: Path, force: bool = False) -> list[str]:
 
 
 def apply_one(raw_dir: Path, note_id: str, cfg: classifier.LLMConfig) -> dict:
-    """给单条补建议。返回写回结果，供调用方统计。"""
+    """Generate one suggestion and report whether it was saved."""
     meta = store.read_meta(raw_dir, note_id)
     if meta is None:
         return {"note_id": note_id, "status": "missing_meta"}
@@ -85,7 +65,7 @@ def apply_one(raw_dir: Path, note_id: str, cfg: classifier.LLMConfig) -> dict:
     meta["system_suggest_confidence"] = conf
     meta["system_suggest_model"] = model_note
     meta["system_suggest_at"] = datetime.now(timezone.utc).astimezone().isoformat(timespec="seconds")
-    # 只更新 pipeline_version 的 llm 段，不碰其它能力位
+    # Keep non-model components of the pipeline version.
     pv = meta.get("pipeline_version", "")
     parts = pv.split(";")
     parts = [p for p in parts if not p.startswith("llm=")]
@@ -141,7 +121,6 @@ def main(argv: list[str] | None = None) -> int:
             print(f"  ... 另 {len(ids) - 10} 篇")
         return 0
 
-    # 走与采集同一节奏节流：不因为补分类就把接口打爆
     ok = 0
     empty = 0
     failed = 0
@@ -153,7 +132,7 @@ def main(argv: list[str] | None = None) -> int:
         elif r["category"]:
             ok += 1
         else:
-            empty += 1  # 模型看不准就留空，这是正确行为
+            empty += 1
         if i % 20 == 0 or i == len(ids):
             print(f"[classify] {i}/{len(ids)}  有建议 {ok}  留空 {empty}  异常 {failed}")
         if args.pause > 0 and i < len(ids):

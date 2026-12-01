@@ -1,18 +1,5 @@
 #!/usr/bin/env python3
-"""知识库构建流水线：选类 → 分包 → 骨架 → 校验。
-
-四个阶段解耦，任何一步都可单独重跑：
-
-  select    读源数据库，生成大类选择清单（CSV），由人勾选入库与否
-  plan      读选择清单，按主题映射把素材打成输入包（超阈值自动分片）
-  scaffold  按计划为每个主题生成 md 骨架
-  check     核对进度：给 --vault 时认知识库里的成品，没给只看草稿
-
-数据源是 data/state/library.sqlite，不再扫 data/raw/：字段筛选与统计在库里一句 SQL
-就够，扫目录要读 806 个 JSON。库里还没有东西时先跑 python3 -m service db import。
-
-主题划分不靠关键词猜测，只认 data/derived/topic_map.json 的显式映射。
-"""
+"""Select categories, prepare source packs, and inspect topic draft progress."""
 from __future__ import annotations
 
 import argparse
@@ -31,6 +18,7 @@ if str(ROOT) not in sys.path:
 from service import library, selection, summary, taxonomy  # noqa: E402
 from service.config import Config  # noqa: E402
 from service.selection import COLUMNS  # noqa: E402
+from service.summary import slug  # noqa: E402
 
 config = Config()
 DB = config.library_db
@@ -42,10 +30,9 @@ PACKS = OUT / "packs"
 DRAFTS = OUT / "drafts"
 
 TAG_RE = re.compile(r"#\S+?\[话题\]")
-CHUNK_BYTES = 60_000  # 单个输入包上限，超过则分片
+CHUNK_BYTES = 60_000
 
-# 库的列名比 meta 字段短（final_category / suggest_category）。下游一律用 meta
-# 的名字，这里做一次别名映射——否则每个读取点都要记住两套名字。
+# Map SQLite fields to the names used in archived metadata.
 META_ALIAS = {
     "human_final_category": "final_category",
     "system_suggest_category": "suggest_category",
@@ -55,7 +42,7 @@ META_ALIAS = {
 
 
 def confirmed(db_path: Path | None = None) -> list[dict]:
-    """取已确认素材，自带拼好的正文。"""
+    """Read reviewed notes with their archived text and tags from SQLite."""
     db = Path(db_path or DB)
     if not db.exists():
         raise SystemExit(f"缺少源数据库：{db}\n先跑： python3 -m service db import")
@@ -88,11 +75,7 @@ TEMPLATE_TOPIC_MAP = ROOT / "templates" / "topic_map.json"
 
 
 def load_topic_map() -> dict:
-    """读主题映射。本地 > 仓库模板 > 按细类兜底，保证新环境 clone 下来就能跑。
-
-    个人改过的映射放在 data/derived/，不进仓库；模板改了只影响使用模板的人。
-    只有两者都没有时才从数据反推——反推出来的表按细类切，主题会很碎。
-    """
+    """Load a local map or the bundled fallback template."""
     if TOPIC_MAP.exists():
         return json.loads(TOPIC_MAP.read_text(encoding="utf-8"))
     if TEMPLATE_TOPIC_MAP.exists():
@@ -115,11 +98,7 @@ def load_topic_map() -> dict:
 
 
 def cmd_select(args) -> int:
-    """生成大类选择清单。已有勾选原样保留，新增大类留空（不选）。
-
-    归类为空的不进清单——没有分类的素材汇不到任何主题，列出来只会让清单多一行
-    空大类。已有清单存在时只更新条数与样例，人的勾选和目标目录不动。
-    """
+    """Refresh the category list without clearing existing choices."""
     items = confirmed()
     groups: dict[str, list] = defaultdict(list)
     unclassified = 0
@@ -180,11 +159,7 @@ def cmd_select(args) -> int:
 
 
 def read_selection(path: Path | None = None) -> dict[str, str]:
-    """读勾选结果，只返回标了「是」的大类。
-
-    「否」和空值都不进计划。早期版本把两种标记都收进字典，下游用 `in` 判断
-    是否选中，于是「否」的行照样被汇总——等于勾了没用。
-    """
+    """Return the categories marked for inclusion."""
     p = Path(path or SELECT_CSV)
     if not p.exists():
         raise SystemExit(f"缺少选择清单：{p}")
@@ -202,21 +177,13 @@ def read_selection(path: Path | None = None) -> dict[str, str]:
 
 
 def split_by_topic(items: list[dict], tmap: dict) -> tuple[dict[tuple[str, str], list[dict]], list[str]]:
-    """按 大类→主题 分组。
-
-    三种输入都要能落位：
-      1. 主题名本身就是词表里的主题（采集期归类的产物）→ 直接用它
-      2. 老数据里的自由标签（"大模型学习"）→ 查 topic_map 的别名
-      3. 都没有 → 落到该大类的 default，并记进 unmapped
-
-    unmapped 只统计真没对上的，不静默塞进「未归类」——它涨起来说明词表漏了东西。
-    """
+    """Group notes by category and topic, tracking unmapped topics."""
     sub2topic = {}
     for cat, topics in tmap.items():
         for topic, subs in topics.items():
             if topic == "__default__":
                 continue
-            sub2topic[(cat, topic)] = topic  # 主题名自映射：新数据不用别名表
+            sub2topic[(cat, topic)] = topic  # Use a matching topic name when there is no explicit alias.
             for s in subs:
                 sub2topic[(cat, s)] = topic
     for cat in taxonomy.names():
@@ -239,18 +206,8 @@ def split_by_topic(items: list[dict], tmap: dict) -> tuple[dict[tuple[str, str],
     return out, unmapped
 
 
-def slug(topic: str) -> str:
-    """主题名转文件名：去空格，保留中文与连字符。"""
-    return re.sub(r"\s+", "_", topic.strip())
-
-
 def item_cost(m: dict) -> int:
-    """单条在包里的实际占用。
-
-    只按正文长度装填会超限：包内每条还有 `## [note_id] 标题`、`tags:`、
-    空行这几项固定开销，806 条累积起来是几万字符。实测只算正文时包到过
-    62025 字符，超过 60K 上限。
-    """
+    """Estimate the size of a packed record, including its metadata and headings."""
     return (
         len(m.get("_text") or "")
         + len(m.get("note_id", ""))
@@ -261,7 +218,7 @@ def item_cost(m: dict) -> int:
 
 
 def chunk_items(ms: list[dict], limit: int) -> list[list[dict]]:
-    """按实际占用贪心装填；单条超限时自己成一片（不再切正文）。"""
+    """Fill packs up to the target size, with an oversized note in its own pack."""
     chunks, cur, size = [], [], 0
     for m in ms:
         n = item_cost(m) or 1
@@ -356,7 +313,7 @@ def cmd_plan(args) -> int:
 
 
 def frontmatter(text: str) -> dict:
-    """解析简单 YAML 头；支持 `key:` 后跟多行 `  - item` 列表。"""
+    """Read simple YAML scalar fields and list values from Markdown frontmatter."""
     if not text.startswith("---"):
         return {}
     end = text.find("\n---", 4)
@@ -385,11 +342,7 @@ def frontmatter(text: str) -> dict:
 
 
 def summary_index(vault: Path) -> dict[tuple[str, str], Path]:
-    """扫知识库里由本流水线生成的 md，按 frontmatter 的 topic 建索引。
-
-    只认 `type: xhs_summary`，vault 里其他笔记一概不碰。按 frontmatter 而非目录
-    结构定位，换了目标目录也不会失效。
-    """
+    """Index generated vault files by their frontmatter topic."""
     out: dict[tuple[str, str], Path] = {}
     for md in vault.rglob("*.md"):
         try:
@@ -407,10 +360,7 @@ def summary_index(vault: Path) -> dict[tuple[str, str], Path]:
 
 
 def judge(text: str, need: set[str], is_summary: bool) -> tuple[str, str]:
-    """判定一份产物写完没有。返回 (状态, 说明)，状态取 ok / partial / skeleton。
-
-    成品只看 generated 段：manual 段是人写的补充，内容再多也不能证明素材被汇总过。
-    """
+    """Classify a draft as complete, partial, or a skeleton."""
     if is_summary:
         body = summary.parse(text)["generated"] or ""
     else:
@@ -428,11 +378,7 @@ def judge(text: str, need: set[str], is_summary: bool) -> tuple[str, str]:
 
 
 def cmd_check(args) -> int:
-    """核对计划里的主题写完了没有。
-
-    成品在知识库里才算数，草稿只是中间态——删掉草稿不该让进度归零。给 --vault
-    时优先认知识库里的成品，没有成品的再看草稿，两者都没有才算没写。
-    """
+    """Report which planned topics have complete drafts."""
     if not PLAN.exists():
         raise SystemExit(f"缺少计划文件：{PLAN}")
     plan = json.loads(PLAN.read_text(encoding="utf-8"))
@@ -507,7 +453,7 @@ def cmd_check(args) -> int:
 
 
 def cmd_scaffold(args) -> int:
-    """为每个主题生成 md 骨架。已存在的文件不覆盖。"""
+    """Create a Markdown skeleton for each topic without overwriting drafts."""
     if not PLAN.exists():
         raise SystemExit(f"缺少计划文件：{PLAN}")
     plan = json.loads(PLAN.read_text(encoding="utf-8"))
@@ -553,15 +499,15 @@ def cmd_scaffold(args) -> int:
     return 0
 
 
-def main() -> int:
-    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(description="选择分类、生成素材包、创建草稿或检查汇总进度")
     sub = ap.add_subparsers(dest="cmd", required=True)
     sub.add_parser("select", help="生成大类选择清单")
     sub.add_parser("plan", help="按选择与主题映射生成输入包")
     sub.add_parser("scaffold", help="为每个主题生成 md 骨架")
     ck = sub.add_parser("check", help="校验汇总产物覆盖率")
     ck.add_argument("--vault", help="知识库根目录，也可用环境变量 XHS_VAULT；给了就优先认已入库的成品")
-    args = ap.parse_args()
+    args = ap.parse_args(argv)
     return {
         "select": cmd_select,
         "plan": cmd_plan,

@@ -1,10 +1,5 @@
 #!/usr/bin/env python3
-"""提交前闸门（内容）：扫出真正的凭证值。
-
-路径闸门挡的是"文件放错地方"，挡不住"cookie 被贴进 README 的示例里"。
-这条规则只认**长到不可能是占位符**的值，避免把 `xsec_token=<token>` 这类
-文档示例误判成泄漏。
-"""
+"""Scan source files for credential values before commit."""
 
 from __future__ import annotations
 
@@ -12,7 +7,7 @@ import re
 import sys
 from pathlib import Path
 
-# 每条都要求足够长的真实值形态；示例里的 `<token>`、`...`、`A B` 不会命中。
+# Require realistic credential lengths so placeholders do not match.
 RULES = (
     (re.compile(r"\ba1=[0-9a-f]{16,}"), "a1 cookie 值"),
     (re.compile(r"\bweb_session=[0-9a-f]{16,}"), "web_session cookie 值"),
@@ -22,7 +17,7 @@ RULES = (
     (re.compile(r"-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----"), "私钥"),
 )
 
-# 这些目录里的内容天然是"看起来像凭证"的样本。
+# Fixture files contain credential-like sample values.
 SKIP_DIRS = ("tests/fixtures/",)
 
 
@@ -30,7 +25,7 @@ def scan(path: Path) -> list[str]:
     try:
         text = path.read_text(encoding="utf-8")
     except (UnicodeDecodeError, OSError):
-        return []  # 二进制或读不了：路径闸门负责，不在这里报
+        return []
     hits = []
     for i, line in enumerate(text.splitlines(), 1):
         for rx, what in RULES:

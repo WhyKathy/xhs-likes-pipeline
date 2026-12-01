@@ -1,13 +1,4 @@
-"""给已经落盘的笔记补 OCR。
-
-图片在本地，不需要再访问小红书——只读 images/、写 ocr_text.md 和 meta 里的
-pipeline_version。用于两种情况：
-  1. 之前没装 OCR，已有的一批只有正文和图片
-  2. 换了 OCR 引擎想重跑
-
-不改 source_status：OCR 缺失是环境问题，不是这篇笔记的缺陷。
-用法：python3 tools/backfill_ocr.py [--limit N]
-"""
+"""Add OCR text to existing note archives."""
 
 from __future__ import annotations
 
@@ -40,7 +31,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 
 
 def retag(version: str, backend: str) -> str:
-    """把 pipeline_version 里的 ocr=xxx 换成当前后端，其余段原样保留。"""
+    """Replace only the OCR backend component of the pipeline version."""
     parts = [p for p in (version or "").split(";") if p]
     if not parts:
         return f"0.1.0;ocr={backend}"
@@ -110,7 +101,6 @@ def main(argv: list[str] | None = None) -> int:
         else:
             done += 1
 
-        # pipeline_version 记下这批是用哪套引擎补的
         meta["pipeline_version"] = retag(meta.get("pipeline_version", ""), ocr.backend())
         store.write_meta(root, nid, meta)
 

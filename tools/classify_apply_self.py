@@ -1,17 +1,4 @@
-"""把本地人工判定的分类写入 meta 的 system_suggest_* 字段。
-
-与 classify_run.py 的区别：不请求任何 LLM API，分类来自一份本地 TSV
-（note_id <tab> 分类 <tab> 置信度）。用于已经逐篇读过、由人直接给出
-分类建议的场景。人工字段（human_* / review_status）一律不碰。
-
-用法：
-
-    python3 tools/classify_apply_self.py --src data/tmp/class_self_final.tsv --dry-run
-    python3 tools/classify_apply_self.py --src data/tmp/class_self_final.tsv
-
-TSV 必须恰好覆盖 raw/ 下全部 note_*，多一条、少一条都拒绝执行。
-model 标记为 "self"（来源是人，不是模型），便于后续抽检区分。
-"""
+"""Copy locally reviewed classifications into suggestion fields."""
 
 from __future__ import annotations
 

@@ -1,10 +1,4 @@
-"""内容词表：大类与主题的唯一来源。
-
-一个主题只属于一个大类，所以「选中主题」就等于「定下大类」——采集期判一次，
-下游查表即可，不需要第二次判断，也就不可能出现主题与大类各说各话。
-
-本地 `data/derived/taxonomy.json` 存在时覆盖仓库模板，改词不必动代码。
-"""
+"""Load the shared vocabulary for note categories and topics."""
 
 from __future__ import annotations
 
@@ -48,7 +42,7 @@ def topics_of(category: str, state_dir: Path | None = None) -> list[str]:
 
 
 def default_of(category: str, state_dir: Path | None = None) -> str:
-    """该大类没主题可用时的落点。类目不存在返回空串。"""
+    """Return a category's fallback topic or an empty string."""
     for c in categories(state_dir):
         if c["name"] == category:
             return c.get("default") or (c["topics"][0] if c["topics"] else "")
@@ -56,7 +50,7 @@ def default_of(category: str, state_dir: Path | None = None) -> str:
 
 
 def category_of(topic: str, state_dir: Path | None = None) -> str:
-    """主题 → 大类。不在词表里返回空串，调用方据此判无效。"""
+    """Return the category of a known topic or an empty string."""
     t = (topic or "").strip()
     if not t:
         return ""
@@ -67,5 +61,5 @@ def category_of(topic: str, state_dir: Path | None = None) -> str:
 
 
 def prompt_block(state_dir: Path | None = None) -> str:
-    """喂给模型的清单。每行「大类：主题、主题…」，模型只需挑冒号后的一个词。"""
+    """Format groups and their allowed topics for the model."""
     return "\n".join(f"{c['name']}：{'、'.join(c['topics'])}" for c in categories(state_dir))

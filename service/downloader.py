@@ -1,9 +1,4 @@
-"""媒体直链下载。
-
-按 PRD §5.3：图片/封面默认走普通 GET，不带凭证、不带 Referer——
-两个参考实现（Obsidian 导入插件、XHS-Downloader）都是这么做的，说明 CDN 侧不校验来源。
-若 CDN 开始校验返回 403，会降级走浏览器登录态通道；两路都失败才落 partial。
-"""
+"""Download, validate, and atomically store note images."""
 
 from __future__ import annotations
 
@@ -37,7 +32,6 @@ def _ext_for(content_type: str, url: str) -> str:
     ct = (content_type or "").split(";")[0].strip().lower()
     if ct in _EXT_BY_TYPE:
         return _EXT_BY_TYPE[ct]
-    # URL 里显式带后缀时用它；小红书的 CDN 链接通常没有后缀
     for e in (".jpg", ".jpeg", ".png", ".webp", ".gif", ".avif"):
         if url.lower().split("?")[0].endswith(e):
             return ".jpg" if e == ".jpeg" else e
@@ -47,7 +41,7 @@ def _ext_for(content_type: str, url: str) -> str:
 def _validate(data: bytes, ctype: str) -> None:
     if not data:
         raise DownloadError("空响应体")
-    # 有些 CDN 在失败时返回 200 + HTML 错误页，按内容类型挡掉，避免存成假图片
+    # Reject HTML error pages returned with a successful HTTP status.
     if ctype and not ctype.lower().startswith("image/"):
         raise DownloadError(f"返回的不是图片: {ctype}")
 
@@ -60,10 +54,7 @@ def _save(data: bytes, ctype: str, url: str, dest_dir: Path, index: int) -> Path
 
 
 def download(url: str, dest_dir: Path, index: int, timeout: float = 30.0) -> Path:
-    """裸连接下载到 dest_dir/{index:02d}.{ext}，返回路径。
-
-    文件名用序号而非原始 hash：序号是 media[] 顺序与 ocr_text.md 段落对应的根基。
-    """
+    """Fetch one image directly and return its saved path."""
     req = urllib.request.Request(
         url, headers={"User-Agent": _UA, "Accept": "image/avif,image/webp,image/*,*/*;q=0.8"}
     )
@@ -86,7 +77,7 @@ def download_via(
     index: int,
     fetch_bytes,
 ) -> Path:
-    """走注入的取字节函数（浏览器 context）下载，走同一套校验与落盘。"""
+    """Fetch bytes through an injected transport and run the same validation."""
     try:
         data, ctype = fetch_bytes(url)
     except Exception as e:
@@ -95,8 +86,6 @@ def download_via(
     return _save(data, ctype, url, dest_dir, index)
 
 
-# 退避序列（秒）。总窗口约 10s：实测 403 的封锁窗口在秒级，0.6/1.2s 这种
-# 短退避落在窗口内，三次尝试全部失败，等于没有重试。
 _RETRY_DELAYS = (1.2, 3.0, 6.0)
 
 
@@ -107,32 +96,12 @@ def download_all(
     fallback=None,
     channel_sink: list[str] | None = None,
 ) -> tuple[list[tuple[int, Path, str]], list[tuple[int, str, str]]]:
-    """按顺序下载全部。单张失败不影响其它（PRD：partial 是正常状态）。
-
-    重试不是可选优化：图片是正文的一部分（图里常有字），一次网络抖动就把
-    这张图永久丢掉、只留一个 partial 记录，之后没人会回来补。
-
-    `retries` 是重试次数，实际尝试 = retries + 1。每次重试的等待取
-    `_RETRY_DELAYS`，超出长度后沿用最后一个值。
-
-    `fallback(url) -> (bytes, content_type)` 是可选的浏览器通道：裸连接出现
-    HTTP 403 时切过去，而不是继续在 403 窗口里重试（实测约 12 分钟自愈，
-    但在那之前整篇会落成 partial）。通道也会更广泛地校验防盗链：一旦 CDN
-    开始校验 Referer，特征就是"正文成功、图片全 403"，那时裸连接怎么退避
-    都救不回来。
-
-    `channel_sink` 收集每张实际用的通道（direct / browser / none），供调用方
-    写进 pipeline_version — 日后能回答"这批图是怎么取到的"。
-
-    返回 (成功列表[(序号, 路径, 源URL)], 失败列表[(序号, 源URL, 原因)])。
-    """
+    """Download images in order and report failures per image."""
     dest_dir = Path(dest_dir)
     dest_dir.mkdir(parents=True, exist_ok=True)
     ok: list[tuple[int, Path, str]] = []
     bad: list[tuple[int, str, str]] = []
     for i, u in enumerate(urls, 1):
-        # 图片是独立的一条通道：一篇 18 图的笔记原本会在两秒内打 18 个请求，
-        # 实测这正是最先被 403 的地方。速率由 pacing.IMG 统一管。
         if i > 1:
             pacing.IMG.wait()
         path: Path | None = None
@@ -145,8 +114,6 @@ def download_all(
                 break
             except DownloadError as e:
                 last = str(e)
-                # 403 直接降级，不退避：封锁窗口以分钟计，秒级重试全落在窗口内。
-                # 浏览器通道也失败就到此为止——同一张图再裸连一次不会变好。
                 if fallback is not None and "HTTP 403" in last:
                     try:
                         path = download_via(u, dest_dir, i, fallback)

@@ -1,15 +1,4 @@
-"""LLM 归类建议：从固定词表里挑一个主题。
-
-两条硬约束（PRD §8.6 / §6.4）：
-  1. 只出建议，绝不写 human_* 字段
-  2. 拿不准时允许返回空主题 + confidence=low，禁止为填满字段强行选词
-
-主题只能取自 `taxonomy` 的词表，模型自造的词一律作废（返回空）——自由词表会让
-知识库的口径随模型措辞漂移，每一批都要人工补映射。
-
-没有配置 LLM 时不报错、不假装成功：返回空主题 + low，并且在 system_suggest_model 里
-写明 "unconfigured"。这比默认给个"其他"更有用——"其他"会被人当成真实建议去复核。
-"""
+"""Request classification suggestions from a fixed taxonomy."""
 
 from __future__ import annotations
 
@@ -43,7 +32,7 @@ def system_prompt(state_dir: Path | None = None) -> str:
 
 
 class LLMConfig:
-    """两种模式：api（自配兼容端点 + key）/ chatgpt（官方会员 OAuth）。"""
+    """Model configuration for a compatible API or an existing ChatGPT session."""
 
     def __init__(self, base_url: str = "", api_key: str = "", model: str = "",
                  mode: str = "chatgpt", state_dir: Path | None = None):
@@ -62,10 +51,7 @@ class LLMConfig:
 
 
 def load_config(state_dir: Path) -> LLMConfig:
-    """优先级：环境变量 > data/state/config.json。
-
-    环境变量优先是为了让 CI / 一次性试跑不必动配置文件。
-    """
+    """Read configuration, with environment variables taking precedence over the file."""
     cfg = {}
     p = Path(state_dir) / "config.json"
     if p.exists():
@@ -85,7 +71,7 @@ def load_config(state_dir: Path) -> LLMConfig:
 
 
 def build_input(title: str, desc: str, tags: list[str], ocr_text: str, note_type: str) -> str:
-    """拼分类输入。截断是有意的：长正文后段信息密度低，全塞进去只是烧 token。"""
+    """Build a bounded prompt from note text and OCR output."""
     parts = [f"标题：{title or '（无）'}"]
     if tags:
         parts.append("话题：" + " ".join("#" + t for t in tags[:10]))
@@ -99,7 +85,7 @@ def build_input(title: str, desc: str, tags: list[str], ocr_text: str, note_type
 
 
 def _extract_json(text: str) -> dict:
-    """从模型输出里抓 JSON。不假设模型严格听话。"""
+    """Find the first JSON object in the model response."""
     if not isinstance(text, str):
         return {}
     text = text.strip()
@@ -130,11 +116,7 @@ def parse_suggestion(text: str, state_dir: Path | None) -> tuple[str, str]:
 
 
 def suggest(cfg: LLMConfig, payload: str, timeout: float = 45.0) -> tuple[str, str, str]:
-    """返回 (主题, 置信度, model_note)。
-
-    任何失败都返回空主题 + low：归类是增强项，不该让一次 500 把整条采集判成失败。
-    请求走 `llm.chat`——api / chatgpt 两种模式的差异只在那里处理，本函数不碰网络细节。
-    """
+    """Return a validated topic, confidence, and model label."""
     if not cfg.configured:
         return "", "low", "unconfigured"
 
@@ -143,7 +125,7 @@ def suggest(cfg: LLMConfig, payload: str, timeout: float = 45.0) -> tuple[str, s
             cfg,
             system_prompt(cfg.state_dir),
             payload,
-            temperature=0.0,  # 归类要可复现，不要创意
+            temperature=0.0,
             max_tokens=60,
             timeout=timeout,
         )
