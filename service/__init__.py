@@ -1,6 +1,3 @@
-"""小红书点赞采集流水线 —— 本地服务。
+"""Local service for archiving and searching liked Xiaohongshu notes."""
 
-零第三方依赖：仅用标准库。OCR 与 LLM 分类为可选能力，缺依赖时降级而非报错。
-"""
-
-__version__ = "0.1.0"
+__version__ = "2.2.1"

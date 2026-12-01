@@ -15,23 +15,30 @@
 
 from __future__ import annotations
 
+import base64
 import json
 import random
 import re
 import time
 import urllib.error
 import urllib.request
+import uuid
+from contextlib import contextmanager
 from pathlib import Path
-from urllib.parse import parse_qs, unquote, urlparse
+from urllib.parse import parse_qs, quote, unquote, urlparse
 
-from .config import Config
+from . import detail, pacing, store
+from .config import MAX_BATCH_ITEMS, Config
+
+# playwright 故意不在模块级导入：没装它的环境仍要能 import 本模块跑解析测试。
 
 HOME = "https://www.xiaohongshu.com/explore"
 # 实测（2026-11-28，账号 5ab701a6…）：赞过页的 query 是 tab=liked，不是 tab=likes。
 # 写成 likes 不会报错，会安静地落到「笔记」标签——于是采到的是自己发的帖子。
 LIKES_URL = "https://www.xiaohongshu.com/user/profile/{uid}?tab=liked"
 
-API_PAT = re.compile(r"/api/sns/web|edith\.xiaohongshu\.com", re.I)
+LIKES_API_PATH = "/api/sns/web/v1/note/like/page"
+LIKES_API_HOSTS = {"www.xiaohongshu.com", "edith.xiaohongshu.com"}
 HEX_ID = re.compile(r"^[0-9a-fA-F]{16,32}$")
 
 _ID_KEYS = ("note_id", "noteId", "noteIdStr")
@@ -47,7 +54,7 @@ SETTLE_MS = 1800
 def harvest(obj: object, limit: int = 40000) -> dict[str, str]:
     """递归找出所有「同一层同时有 note_id 和 xsec_token」的对象。
 
-    不猜接口路径：路径改得比结构勤。这里认的是结构特征，所以页面改版也不必跟着改规则。
+    The caller restricts these objects to the liked-notes response.
     """
     out: dict[str, str] = {}
     stack: list[object] = [obj]
@@ -81,8 +88,6 @@ def harvest(obj: object, limit: int = 40000) -> dict[str, str]:
 
 
 def source_url(note_id: str, token: str) -> str:
-    from urllib.parse import quote
-
     return (
         f"https://www.xiaohongshu.com/explore/{note_id}"
         f"?xsec_token={quote(token, safe='')}&xsec_source=pc_user"
@@ -131,7 +136,12 @@ class IngestClient:
         )
         try:
             with urllib.request.urlopen(req, timeout=30) as r:
-                return json.loads(r.read().decode("utf-8"))
+                result = json.loads(r.read().decode("utf-8"))
+            if isinstance(result, dict) and isinstance(result.get("results"), list):
+                return result
+            return {"error": "本地服务返回的投递结果格式不正确"}
+        except ValueError:
+            return {"error": "本地服务返回的投递结果无法解析"}
         except urllib.error.HTTPError as e:
             return {"error": f"HTTP {e.code}", "results": []}
         except (urllib.error.URLError, OSError) as e:
@@ -139,17 +149,6 @@ class IngestClient:
 
 
 # ---------------------------------------------------------------- 浏览器
-
-
-def _logged_in(ctx) -> bool:
-    """仅用于诊断输出，不作为登录判据（见 probe_login 的注释）。"""
-    try:
-        for c in ctx.cookies():
-            if c.get("name") == "web_session" and c.get("value"):
-                return True
-    except Exception:
-        return False
-    return False
 
 
 _UID_JS = """
@@ -246,6 +245,10 @@ def classify_guard(raw_url: str, hit: str = "") -> tuple[str, str]:
     return "ok", ""
 
 
+def _profile_lock(profile_dir: Path):
+    return store.file_lock(profile_dir.with_name(profile_dir.name + ".lock"), blocking=False)
+
+
 class BrowserFetch:
     """用已登录的浏览器上下文抓详情页。
 
@@ -263,34 +266,30 @@ class BrowserFetch:
         profile_dir: Path,
         log,
         headless: bool = False,
-        min_gap: float | None = None,
-        max_gap: float | None = None,
     ):
         self.profile_dir = profile_dir
         self.log = log
         self.headless = headless
-        # 节奏不再由这里管，统一交给 pacing.DOC。保留这两个参数只是为了兼容
-        # 老调用方：显式传了就映射成速率上限（60/max_gap）与最小间隔。
-        if min_gap is not None or max_gap is not None:
-            from . import pacing
-
-            if max_gap:
-                pacing.DOC.per_min = 60.0 / float(max_gap)
-            if min_gap is not None:
-                pacing.DOC.min_gap = float(min_gap)
         self._pw = None
         self._ctx = None
         self._page = None
         self._nav_used = 0
 
+    @contextmanager
+    def session(self):
+        """Own the profile until the same thread closes its browser."""
+        with _profile_lock(self.profile_dir) as available:
+            try:
+                yield available
+            finally:
+                if available:
+                    self.close()
+
     def open(self) -> None:
         from playwright.sync_api import sync_playwright
 
         self.profile_dir.mkdir(parents=True, exist_ok=True)
-        # capture 与 worker 共用同一个 Chrome profile。新点赞进来时 batch 会
-        # 立刻落队列，worker 可能在 capture 还没关窗时抢先启动浏览器，Chrome
-        # 会把第二个进程并进已有会话并直接退出，抛 TargetClosedError。
-        # 不能让一个批次因此全军覆没：关掉残留上下文，等窗口退出再重试。
+        # Retry startup errors even while the app owns the profile.
         for attempt in range(3):
             try:
                 self._pw = sync_playwright().start()
@@ -311,12 +310,13 @@ class BrowserFetch:
                     raise
                 self.log(
                     f"[fetch] 浏览器启动冲突（第 {attempt + 1}/3 次），"
-                    "可能是采集窗口还没关，5 秒后重试"
+                    "请确认没有外部 Chrome 占用，5 秒后重试"
                 )
                 time.sleep(5)
 
         uid = wait_for_login(self._page, self.log)
         if not uid:
+            self.close()
             raise RuntimeError("浏览器未登录，无法抓取详情页")
         self.log("[fetch] 浏览器已登录，详情页改由该上下文抓取（匿名路径已证实不可用）")
 
@@ -329,14 +329,14 @@ class BrowserFetch:
         """
         return bool(html) and ("noteDetailMap" in html or '"noteId"' in html)
 
-    def _wait_rendered(self, note_id: str) -> str:
+    def _wait_rendered(self) -> str:
         """等正文真的挂上去，返回命中的判据（dom / state / 空串）。
 
         为什么不能只等固定时长：详情页是客户端渲染，`domcontentloaded` 时
         只有骨架，正文要等数据回来才进 DOM。实测 1.2s 拿到的仍是 37KB 空壳，
         3s 才是 345KB 完整页——之前 774 条全失败就是卡在这个时长上。
         """
-        js = """(nid) => {
+        js = """() => {
             const box = document.querySelector('#noteContainer') || document.querySelector('.note-container');
             if (box && box.innerText.trim().length > 20) return 'dom';
             try {
@@ -347,7 +347,7 @@ class BrowserFetch:
             return '';
         }"""
         try:
-            handle = self._page.wait_for_function(js, arg=note_id, timeout=15000)
+            handle = self._page.wait_for_function(js, timeout=15000)
             return (handle.json_value() if handle else "") or ""
         except Exception:
             return ""
@@ -411,8 +411,6 @@ class BrowserFetch:
         invalid，而是整轮采集直接停机：128 条待抓里只要有一条 token 过期，
         队列就再也推不动。
         """
-        from . import detail
-
         try:
             r = self._page.evaluate(self._RESTRICT_JS) or {}
         except Exception:
@@ -430,8 +428,6 @@ class BrowserFetch:
         风控生效时服务端会把详情页转走，导航一直不停，重试也拿不到——那种情况
         由 _check_restricted 提前拦住，不走这里。
         """
-        from . import detail
-
         last = ""
         for _ in range(tries):
             try:
@@ -445,8 +441,6 @@ class BrowserFetch:
         raise detail.DetailError(f"页面持续跳转，读不到内容: {last}", retryable=True)
 
     def __call__(self, url: str) -> str:
-        from . import detail
-
         if self._ctx is None:
             self.open()
 
@@ -454,11 +448,6 @@ class BrowserFetch:
         # ECONNRESET 直接重置，而同一时刻 page.goto 畅通。用它只会白耗额度、
         # 再退回导航，等于每篇多送一次可疑请求。
         self._pace()
-
-        note_id = ""
-        m = re.search(r"/(?:explore|discovery/item)/([0-9a-f]{24})", url)
-        if m:
-            note_id = m.group(1)
 
         try:
             self._page.goto(url, wait_until="domcontentloaded", timeout=45000)
@@ -468,7 +457,7 @@ class BrowserFetch:
         # 先看是不是被转到了验证页，再决定要不要继续读内容
         self._check_restricted()
 
-        ready = self._wait_rendered(note_id)
+        ready = self._wait_rendered()
         html = self._content()
 
         # 用运行时 state 替换 DOM 里那一段 SSR 文本，让存档的 HTML 自带真数据。
@@ -480,11 +469,7 @@ class BrowserFetch:
             runtime = ""
 
         if runtime:
-            sm = detail._STATE_RE.search(html)
-            if sm:
-                html = html[: sm.start(1)] + runtime + html[sm.end(1):]
-            else:
-                html = f"<script>window.__INITIAL_STATE__={runtime}</script>" + html
+            html = detail.replace_state(html, runtime)
         elif not self._looks_like_note(html):
             # 运行时没有 note，DOM 也没有：先排除被转走（风控），再判空壳。
             # 这两件事的处置完全不同——空壳值得重试，被风控要立刻停。
@@ -496,8 +481,6 @@ class BrowserFetch:
 
         self._nav_used += 1
         if self._nav_used == 1:
-            from . import pacing
-
             self.log(f"[fetch] 导航通道就绪（判据 {ready}，运行时 state {len(runtime)} 字符）")
             self.log(f"[pace] {pacing.describe()}")
         self._after_note()
@@ -511,14 +494,10 @@ class BrowserFetch:
         实测吞吐会从 7 条/分钟涨到 16 条/分钟。速率要按"每分钟多少次"定，
         再倒推等待。
         """
-        from . import pacing
-
         pacing.DOC.wait()
 
     def _after_note(self) -> None:
         """一篇处理完之后：记一次，到点做长停顿。"""
-        from . import pacing
-
         pacing.DOC.tick()
 
     def fetch_image(self, url: str) -> tuple[bytes, str]:
@@ -531,8 +510,6 @@ class BrowserFetch:
 
         返回 (bytes, content_type)；HTTP 非 200 抛异常，由调用方记原因。
         """
-        import base64
-
         if self._ctx is None:
             self.open()
         result = self._page.evaluate(
@@ -554,13 +531,18 @@ class BrowserFetch:
         return base64.b64decode(result.get("b64") or ""), result.get("ct") or ""
 
     def close(self) -> None:
-        for obj in (self._ctx, self._pw):
+        """先关上下文再停 playwright；幂等，启动重试循环里会反复调用。"""
+        if self._ctx is not None:
             try:
-                if obj is not None:
-                    obj.close() if obj is self._ctx else obj.stop()
+                self._ctx.close()
             except Exception:
                 pass
-        self._ctx = self._pw = None
+        if self._pw is not None:
+            try:
+                self._pw.stop()
+            except Exception:
+                pass
+        self._ctx = self._pw = self._page = None
 
 
 class Capturer:
@@ -579,7 +561,9 @@ class Capturer:
         self.keep_open = keep_open
         self.profile_dir = cfg.data_dir / "browser-profile"
         self.pending_ids: list[str] = []  # CDP requestId 队列
-        self.seen: dict[str, str] = {}
+        self.seen: set[str] = set()
+        self.pending_pairs: dict[str, str] = {}
+        self.rejected: set[str] = set()
         self.new_count = 0
         self.dup_count = 0
         # 诊断计数。采集"静默成功 0 条"是最难查的故障：分不清是没登录、
@@ -602,7 +586,8 @@ class Capturer:
             rtype = params.get("type") or ""
             if rtype not in ("XHR", "Fetch"):
                 return
-            if not API_PAT.search(url):
+            endpoint = urlparse(url)
+            if endpoint.hostname not in LIKES_API_HOSTS or endpoint.path != LIKES_API_PATH:
                 return
             self.api_seen.add(url.split("?")[0][:120])
             rid = params.get("requestId")
@@ -622,12 +607,10 @@ class Capturer:
             text = body.get("body") or ""
             if body.get("base64Encoded"):
                 try:
-                    import base64
-
                     text = base64.b64decode(text).decode("utf-8", "replace")
                 except Exception:
                     continue
-            if "xsec_token" not in text:
+            if not any(key in text for key in _TOKEN_KEYS):
                 continue  # 便宜的预筛：绝大多数响应不含目标字段
             self.body_with_token += 1
             try:
@@ -638,34 +621,47 @@ class Capturer:
             if not pairs:
                 continue
             self.body_matched += 1
-            fresh = {k: v for k, v in pairs.items() if k not in self.seen}
-            if fresh:
-                self.seen.update(fresh)
-                got += len(fresh)
-                self._push(fresh)
+            for nid, token in pairs.items():
+                if nid in self.seen or nid in self.rejected:
+                    continue
+                if nid not in self.pending_pairs:
+                    got += 1
+                self.pending_pairs[nid] = token
+        self._push()
         return got
 
-    def _push(self, pairs: dict[str, str]) -> None:
-        client = self.client
-        items = [
-            {"note_id": nid, "source_url": source_url(nid, tok), "capture_via": "browser"}
-            for nid, tok in pairs.items()
-        ]
-        res = client.send(items, batch_id=f"browser-{int(time.time())}")
-        for r in res.get("results") or []:
-            st = r.get("status")
-            if st == "created":
-                self.new_count += 1
-            elif st in ("exists", "skipped"):
-                self.dup_count += 1
-            else:
-                self.log(f"[capture] {r.get('note_id')} 被拒：{r.get('reason')}")
-        if res.get("error"):
-            self.log(f"[capture] 投递失败：{res['error']}")
-        self.log(
-            f"[capture] 本轮 +{len(items)} 条｜累计新入库 {self.new_count}"
-            f"｜已在库 {self.dup_count}"
-        )
+    def _push(self) -> None:
+        pairs = list(self.pending_pairs.items())
+        for offset in range(0, len(pairs), MAX_BATCH_ITEMS):
+            items = [
+                {"note_id": nid, "source_url": source_url(nid, tok), "capture_via": "browser"}
+                for nid, tok in pairs[offset:offset + MAX_BATCH_ITEMS]
+            ]
+            batch = {item["note_id"] for item in items}
+            res = self.client.send(items, batch_id=f"browser-{uuid.uuid4().hex}")
+            if res.get("error"):
+                self.log(f"[capture] 投递失败，保留待重试：{res['error']}")
+                break
+            for result in res.get("results", []):
+                if not isinstance(result, dict):
+                    continue
+                nid = result.get("note_id")
+                if not isinstance(nid, str) or nid not in batch or nid not in self.pending_pairs:
+                    continue
+                status = result.get("status")
+                if status in ("created", "queued"):
+                    self.new_count += 1
+                elif status in ("exists", "skipped"):
+                    self.dup_count += 1
+                elif status == "rejected":
+                    self.rejected.add(nid)
+                    del self.pending_pairs[nid]
+                    self.log(f"[capture] {nid} 被拒：{result.get('reason')}")
+                    continue
+                else:
+                    continue
+                self.seen.add(nid)
+                del self.pending_pairs[nid]
 
     @staticmethod
     def _hold(page) -> None:
@@ -698,13 +694,20 @@ class Capturer:
                 self.log(f"[capture]   · {u}")
 
     def run(self) -> int:
-        from playwright.sync_api import sync_playwright
-
         self.cfg.ensure()
         self.client = IngestClient(self.cfg)
         if not self.client.discover():
             self.log("[capture] 本地服务没在跑。先另开一个终端执行：python3 -m service serve")
             return 2
+
+        with _profile_lock(self.profile_dir) as available:
+            if not available:
+                self.log("[capture] Chrome 正在采集列表或抓取详情，等当前任务结束后重试。")
+                return 1
+            return self._run_browser()
+
+    def _run_browser(self) -> int:
+        from playwright.sync_api import sync_playwright
 
         self.profile_dir.mkdir(parents=True, exist_ok=True)
         self.log(f"[capture] 浏览器配置目录 {self.profile_dir}（登录态只存在这里）")
@@ -717,12 +720,9 @@ class Capturer:
                 viewport={"width": 1280, "height": 900},
                 args=["--disable-blink-features=AutomationControlled"],
             )
+            page = None
             try:
                 page = ctx.pages[0] if ctx.pages else ctx.new_page()
-                cdp = ctx.new_cdp_session(page)
-                cdp.send("Network.enable")
-                cdp.on("Network.responseReceived", self._on_response)
-
                 page.goto(HOME, wait_until="domcontentloaded")
                 page.wait_for_timeout(1200)
                 uid = wait_for_login(page, self.log)
@@ -731,27 +731,21 @@ class Capturer:
 
                 page.wait_for_timeout(SETTLE_MS)
                 self.log(f"[capture] 用户 {uid}，进入赞过页")
+                cdp = ctx.new_cdp_session(page)
+                cdp.send("Network.enable")
+                cdp.on("Network.responseReceived", self._on_response)
                 page.goto(LIKES_URL.format(uid=uid), wait_until="domcontentloaded")
                 page.wait_for_timeout(SETTLE_MS + 1200)
                 self._drain(cdp)
 
                 cards = self._count_cards(page)
                 self.log(f"[capture] 页面当前可见笔记卡片 {cards} 个，已见过 {len(self.api_seen)} 个接口")
-                if cards <= 0:
-                    self.log(
-                        "[capture] 赞过页没有卡片。多半是没真正登录，或地址带了 tab=likes"
-                        "（正确参数是 tab=liked，写错会停在「笔记」标签）。"
-                    )
-                    self._summary()
-                    if not self.keep_open:
-                        return 1
-                    self.log("[capture] 窗口保留，你确认页面情况后手动关闭窗口即可退出。")
-                    self._hold(page)
-                    return 1
+                if cards <= 0 and not self.body_matched:
+                    self.log("[capture] 赞过页没有可识别笔记，请确认浏览器处于已登录的赞过列表。")
 
                 return self._scroll_loop(page, cdp)
             finally:
-                if self.keep_open:
+                if self.keep_open and page is not None:
                     self.log("[capture] --keep-open：窗口保留，手动关闭窗口后退出。")
                     try:
                         self._hold(page)
@@ -778,7 +772,7 @@ class Capturer:
                 page.mouse.wheel(0, random.randint(500, 900))
             except Exception as e:
                 self.log(f"[capture] 滚动失败：{e}")
-                break
+                return 1
 
             page.wait_for_timeout(random.randint(1400, 2600))
             fresh = self._drain(cdp)
@@ -807,14 +801,19 @@ class Capturer:
                 idle = 0
 
         self.log(
-            f"[capture] 结束：新入库 {self.new_count} 条，已在库 {self.dup_count} 条。"
+            f"[capture] 结束：新入队或重排 {self.new_count} 条，已受理 {self.dup_count} 条，"
+            f"未确认投递 {len(self.pending_pairs)} 条，被拒 {len(self.rejected)} 条。"
         )
         self._summary()
-        if self.new_count or self.dup_count:
+        if self.pending_pairs or self.rejected:
+            self.log("[capture] 部分笔记未入队；修正投递错误后重新运行 capture。")
+            return 1
+        if self.seen:
             self.log("[capture] 关掉浏览器窗口即可；本地服务会继续串行抓正文/OCR/分类。")
         else:
             self.log(
                 "[capture] 一条都没拿到。看上面的诊断：接口响应为空=没登录/页面没加载，"
-                "有响应但 0 个含 token=接口换了返回结构（改 harvest 规则即可）。"
+                "有响应但 0 个含 token=列表可能为空，或者返回结构已变化。"
             )
+            return 1
         return 0

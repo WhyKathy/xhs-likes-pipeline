@@ -227,7 +227,6 @@ class Handler(BaseHTTPRequestHandler):
                 url,
                 batch_id=batch_id,
                 capture_via=str(it.get("capture_via") or "xhr"),
-                hint=it.get("hint") if isinstance(it.get("hint"), dict) else {},
                 comments=it.get("comments") if isinstance(it.get("comments"), list) else [],
             )
             if st == "created":

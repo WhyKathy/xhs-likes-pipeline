@@ -8,6 +8,7 @@
 from __future__ import annotations
 
 import base64
+import json
 import sys
 import unittest
 from pathlib import Path
@@ -16,7 +17,7 @@ from unittest import mock
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from service import browser as browser_mod  # noqa: E402
-from service.browser import BrowserFetch, classify_guard, harvest, source_url  # noqa: E402
+from service.browser import BrowserFetch, Capturer, classify_guard, harvest, source_url  # noqa: E402
 from tests import tmpdir  # noqa: E402
 
 IMG_ID = "65f0a1c2d3e4f5a6b7c8d9e0"
@@ -56,6 +57,46 @@ class TestHarvest(unittest.TestCase):
     def test_empty(self):
         self.assertEqual(harvest({}), {})
         self.assertEqual(harvest([]), {})
+
+
+class TestCaptureDelivery(unittest.TestCase):
+    def test_capture_only_opens_chrome_once_the_profile_is_free(self):
+        capture = Capturer(browser_mod.Config(Path(tmpdir())), lambda _: None)
+        with mock.patch.object(browser_mod.IngestClient, "discover", return_value=True), \
+                mock.patch.object(capture, "_run_browser", return_value=0) as run_browser:
+            self.assertEqual(capture.run(), 0)
+            with browser_mod._profile_lock(capture.profile_dir) as available:
+                self.assertTrue(available)
+                self.assertEqual(capture.run(), 1)
+                run_browser.assert_called_once()
+            self.assertEqual(capture.run(), 0)
+            self.assertEqual(run_browser.call_count, 2)
+
+    def test_only_likes_are_retried_until_acknowledged(self):
+        cfg = browser_mod.Config(Path(tmpdir()))
+        capture = Capturer(cfg, lambda _: None, max_rounds=0)
+        capture.client = mock.Mock()
+        capture.client.send.side_effect = [
+            {"error": "temporary failure"},
+            {"results": [{"note_id": IMG_ID, "status": "queued"}]},
+        ]
+        cdp = mock.Mock()
+        cdp.send.return_value = {"body": json.dumps({"noteId": IMG_ID, "xsecToken": "fixture"})}
+        for rid, path in (("unrelated", "/api/sns/web/v1/homefeed"),
+                          ("liked", "/api/sns/web/v1/note/like/page")):
+            capture._on_response({
+                "type": "XHR", "requestId": rid,
+                "response": {"url": "https://edith.xiaohongshu.com" + path},
+            })
+
+        self.assertEqual(capture._drain(cdp), 1)
+        cdp.send.assert_called_once_with("Network.getResponseBody", {"requestId": "liked"})
+        self.assertEqual(capture.seen, set())
+        self.assertEqual(capture._scroll_loop(None, cdp), 1)
+        self.assertEqual(capture._drain(cdp), 0)
+        self.assertEqual(capture.seen, {IMG_ID})
+        self.assertEqual(capture.new_count, 1)
+        self.assertEqual(capture._scroll_loop(None, cdp), 0)
 
 
 class TestSourceUrl(unittest.TestCase):

@@ -7,7 +7,9 @@
 from __future__ import annotations
 
 import sys
+import threading
 import unittest
+from contextlib import contextmanager
 from pathlib import Path
 from unittest import mock
 
@@ -15,9 +17,70 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from tests import tmpdir  # noqa: E402
 from service import detail, downloader, ocr, pacing, store  # noqa: E402
+from service.browser import BrowserFetch, _profile_lock  # noqa: E402
 from service.config import Config  # noqa: E402
 from service.queue import Queue  # noqa: E402
-from service.worker import Pipeline, session_stop_notice, token_of  # noqa: E402
+from service.worker import Pipeline, WorkerThread, session_stop_notice, token_of  # noqa: E402
+
+class WorkerShutdownTest(unittest.TestCase):
+    def test_worker_can_be_joined(self):
+        pipeline = mock.Mock()
+        pipeline.queue.reclaim_stale.return_value = 0
+        started = threading.Event()
+        pipeline.run_once.side_effect = started.set
+        worker = WorkerThread(pipeline, poll_interval=0.1, log=lambda _: None)
+        worker.start()
+        try:
+            self.assertTrue(started.wait(2))
+        finally:
+            worker.stop()
+            worker.join(2)
+        self.assertFalse(worker.is_alive())
+
+    def test_busy_profile_leaves_jobs_queued_until_capture_closes(self):
+        cfg = Config(Path(tmpdir())).ensure()
+        q = Queue(cfg.queue_db)
+        nid = "a" * 24
+        q.enqueue(nid, f"https://www.xiaohongshu.com/explore/{nid}?xsec_token=T")
+        fetcher = BrowserFetch(cfg.data_dir / "browser-profile", lambda _: None)
+        pipe = Pipeline(cfg, q, enable_llm=False, enable_ocr=False)
+        blocked = threading.Event()
+        closed = threading.Event()
+        closing_threads = []
+        session = fetcher.session
+
+        @contextmanager
+        def observe_session():
+            with session() as available:
+                if not available:
+                    blocked.set()
+                yield available
+
+        def close():
+            closing_threads.append(threading.current_thread().name)
+            closed.set()
+
+        worker = WorkerThread(pipe, poll_interval=0.01, log=lambda _: None, browser=fetcher)
+        with mock.patch.object(fetcher, "session", observe_session), \
+                mock.patch.object(fetcher, "close", side_effect=close), \
+                mock.patch.object(pipe, "process", return_value={"status": "ok"}):
+            try:
+                with _profile_lock(fetcher.profile_dir) as available:
+                    self.assertTrue(available)
+                    worker.start()
+                    self.assertTrue(blocked.wait(2))
+                    self.assertEqual(q.get(nid)["status"], "queued")
+                self.assertTrue(closed.wait(2))
+                self.assertEqual(q.get(nid)["status"], "done")
+            finally:
+                if worker.ident is not None:
+                    worker.stop()
+                    worker.join(2)
+        self.assertTrue(closing_threads)
+        self.assertEqual(set(closing_threads), {worker.name})
+        with _profile_lock(fetcher.profile_dir) as available:
+            self.assertTrue(available)
+
 
 FIX = Path(__file__).parent / "fixtures"
 IMG_ID = "65f0a1c2d3e4f5a6b7c8d9e0"
@@ -28,11 +91,11 @@ def url_for(note_id: str, token: str = "ABCdef123") -> str:
     return f"https://www.xiaohongshu.com/explore/{note_id}?xsec_token={token}&xsec_source=pc_user"
 
 
-def fake_download(url: str, dest_dir, index: int, timeout: float = 30.0):
+def fake_download(url: str, dest_dir, index: int, timeout: float = 30.0) -> Path:
     """不真的下载：写一个占位文件，够验证落盘顺序与 media[] 就行。"""
     p = Path(dest_dir) / f"{index:02d}.jpg"
     p.write_bytes(b"\xff\xd8\xff\xe0fakejpeg")
-    return p, 12
+    return p
 
 
 class PipeCase(unittest.TestCase):
@@ -173,7 +236,7 @@ class TestFailures(PipeCase):
 
     def test_http_error_non_retryable_no_retry(self):
         with mock.patch.object(
-            detail, "fetch_html", side_effect=detail.DetailError("HTTP 404", retryable=False, status=404)
+            detail, "fetch_html", side_effect=detail.DetailError("HTTP 404", retryable=False)
         ) as f:
             res = self.pipe.process(IMG_ID, url_for(IMG_ID))
         self.assertEqual(res["status"], "invalid")
@@ -185,7 +248,7 @@ class TestFailures(PipeCase):
         def flaky(url, timeout=20.0):
             calls["n"] += 1
             if calls["n"] < 3:
-                raise detail.DetailError("HTTP 429", retryable=True, status=429)
+                raise detail.DetailError("HTTP 429", retryable=True)
             return (FIX / "detail_image.html").read_text(encoding="utf-8")
 
         with mock.patch.object(detail, "fetch_html", side_effect=flaky), self.download():
@@ -222,6 +285,19 @@ class TestFailures(PipeCase):
                 res = self.pipe.process(IMG_ID, url_for(IMG_ID))
                 self.assertEqual(res["status"], "invalid")
                 self.assertNotIn("详情抓取失败", res["reason"])
+
+    def test_three_consecutive_fetch_failures_stop_session(self):
+        """连续 3 篇读不到正文 → 停机：这已经是环境在变，不是单篇的事。"""
+        boom = detail.DetailError("HTTP 500", retryable=False)
+        ids = [IMG_ID, VID_ID, "n3"]
+        for nid in ids:
+            self.pipe.queue.enqueue(nid, url_for(nid))
+        with mock.patch.object(detail, "fetch_html", side_effect=boom):
+            for _ in ids[:-1]:
+                self.assertTrue(self.pipe.run_once())
+            with self.assertRaises(detail.SiteRestricted):
+                self.pipe.run_once()
+        self.assertEqual(self.pipe._soft_fails, 3)
 
     def test_unavailable_page_counts_as_dead_not_soft_fail(self):
         """连着几条 300031 不该累加 _soft_fails（累到 3 就误判环境变了）。"""
@@ -273,7 +349,7 @@ class TestHumanFieldsPreserved(PipeCase):
 
         parsed = detail.parse_detail(html, IMG_ID)
         with self.download():
-            self.pipe._persist(IMG_ID, url_for(IMG_ID), "xhr", parsed, html)
+            self.pipe._persist(IMG_ID, url_for(IMG_ID), "xhr", parsed, html, None)
 
         m2 = store.read_meta(self.cfg.raw_dir, IMG_ID)
         self.assertEqual(m2["human_final_category"], "AI Agent 面试")
@@ -365,6 +441,36 @@ class TestMediaChannel(unittest.TestCase):
 
     def self_fetch(self, html: str):
         return mock.patch.object(detail, "fetch_html", return_value=html)
+
+    def test_partial_degradation_still_tagged(self):
+        """2 张图：1 张降级浏览器成功、1 张两路都失败 —— media 段不能消失。
+
+        回归：原先用集合全等判定，{"browser","none"} 谁也不等于，media= 整段被
+        丢掉，而这段的存在理由正是归因 403。
+        """
+        def forbidden(url, dest_dir, index, timeout=30.0):
+            raise downloader.DownloadError("HTTP 403")
+
+        calls = {"n": 0}
+
+        def flaky_browser(url):
+            calls["n"] += 1
+            if calls["n"] == 1:
+                raise downloader.DownloadError("浏览器也 403")
+            return b"\xff\xd8\xff\xe0browser", "image/jpeg"
+
+        cfg = Config(tmpdir()).ensure()
+        pipe = Pipeline(
+            cfg, Queue(cfg.queue_db), enable_ocr=False, enable_llm=False,
+            log=lambda m: None, media_fallback=flaky_browser,
+        )
+        html = (FIX / "detail_image.html").read_text(encoding="utf-8")
+        with self.self_fetch(html), mock.patch.object(downloader, "download", side_effect=forbidden), \
+             mock.patch.object(downloader.time, "sleep"):
+            res = pipe.process(IMG_ID, url_for(IMG_ID), "xhr")
+        self.assertEqual(res["status"], "partial")
+        meta = store.read_meta(cfg.raw_dir, IMG_ID)
+        self.assertIn("media=browser", meta["pipeline_version"])
 
 
 class TestSessionStopNotice(unittest.TestCase):

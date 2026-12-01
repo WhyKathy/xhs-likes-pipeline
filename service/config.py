@@ -13,6 +13,8 @@ import socket
 import tempfile
 from pathlib import Path
 
+from . import store
+
 APP_ID = "xhs-likes-pipeline"
 PORT_RANGE = range(27180, 27186)
 MAX_BATCH_ITEMS = 300
@@ -21,18 +23,12 @@ MAX_BATCH_ITEMS = 300
 class Config:
     def __init__(self, data_dir: Path | None = None):
         env = os.environ.get("PIPE_DATA_DIR")
-        self.data_dir = Path(data_dir or env or Path.cwd() / "data").resolve()
-        # 只有「用进程默认数据目录」时才由我们托管 tempfile。显式传了目录的
-        # 调用方（测试、临时实例）自己决定临时目录在哪——否则每 new 一个
-        # Config 就把全局 tempfile.tempdir 改到自己的 data/tmp 下，
-        # 下一个测试 mkdtemp 就落在上一个测试的 tmp 里，层层嵌套：
-        # .test-tmp/tmpA/tmp/tmpB/tmp/tmpC/… 路径一路涨到千字符，
-        # 最后 sqlite 报 "unable to open database file"，看起来像代码坏了。
-        #
-        # 职责边界：这里只管**生产进程**（无参 Config）的 tempfile 落点。
-        # 测试进程由 tests/__init__.py 钉到 .test-tmp，且各测试显式传 dir
-        # 给 mkdtemp，两边互不覆盖。因为两边都显式指定目录，tempfile 永远
-        # 不需要探测系统临时目录，也就不会回退到 cwd 建 8 字符垃圾文件。
+        project_root = Path(__file__).resolve().parents[1]
+        self.data_dir = Path(data_dir).resolve() if data_dir else (project_root / (env or "data")).resolve()
+        # 只有无参 Config（生产进程）才托管全局 tempdir。显式传了目录的调用方
+        # 自己负责——否则每 new 一个 Config 就把 tempfile.tempdir 改到自己的
+        # data/tmp，测试的 mkdtemp 层层嵌套，路径涨到千字符后 sqlite 报
+        # "unable to open database file"。
         self._pin_tempdir = data_dir is None and not env
         self.raw_dir = self.data_dir / "raw"
         self.state_dir = self.data_dir / "state"
@@ -56,6 +52,14 @@ class Config:
         return self
 
 
+def _write_runtime(cfg: Config, port: int | None) -> None:
+    """runtime.json 只有三个字段，读写都从这里走。"""
+    data = {"app": APP_ID, "token": cfg.token, "port": port}
+    store.atomic_write_text(
+        cfg.runtime_file, json.dumps(data, ensure_ascii=False, indent=2) + "\n"
+    )
+
+
 def load_or_create_token(cfg: Config) -> str:
     """配对 token 落盘在 data/state/runtime.json。
 
@@ -73,24 +77,20 @@ def load_or_create_token(cfg: Config) -> str:
         except (json.JSONDecodeError, OSError):
             pass
 
-    tok = secrets.token_urlsafe(24)
-    cfg.token = tok
-    data = {"app": APP_ID, "token": tok, "port": None}
-    from . import store
-
-    store.atomic_write_text(
-        cfg.runtime_file, json.dumps(data, ensure_ascii=False, indent=2) + "\n"
-    )
-    return tok
+    cfg.token = secrets.token_urlsafe(24)
+    _write_runtime(cfg, None)
+    return cfg.token
 
 
 def save_port(cfg: Config, port: int) -> None:
-    data = {"app": APP_ID, "token": cfg.token, "port": port}
-    from . import store
+    """端口确定后写回 runtime.json。
 
-    store.atomic_write_text(
-        cfg.runtime_file, json.dumps(data, ensure_ascii=False, indent=2) + "\n"
-    )
+    token 正常已由 load_or_create_token 落盘；这里兜底一次，避免把空 token
+    写进文件——那会让采集端配对失败，还会在下次启动时静默换掉旧 token。
+    """
+    if not cfg.token:
+        load_or_create_token(cfg)
+    _write_runtime(cfg, port)
 
 
 def _port_free(host: str, port: int) -> bool:

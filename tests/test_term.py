@@ -76,6 +76,12 @@ class ReporterTest(unittest.TestCase):
             r = term.Reporter(s)
         self.assertTrue(r.color)
 
+    def test_force_color_zero_keeps_color_off(self):
+        s = FakeStream(tty=False)
+        with patch.dict(os.environ, {"FORCE_COLOR": "0", "TERM": "xterm"}, clear=True):
+            r = term.Reporter(s)
+        self.assertFalse(r.color)
+
     def test_step_success_has_index_timing_and_note(self):
         s = FakeStream()
         with patch.dict(os.environ, {"TERM": "dumb"}, clear=True):

@@ -28,6 +28,13 @@ _STATUSES = ("queued", "processing", "done", "failed", "dead")
 _RAND_SQL = "(abs(random() % 1000000) / 1000000.0)"
 
 
+def _job_row(row: sqlite3.Row) -> dict:
+    """行 → dict。comments 列是 JSON 文本，取出来就解开。"""
+    d = dict(row)
+    d["comments"] = json.loads(d.get("comments") or "[]")
+    return d
+
+
 class Queue:
     def __init__(self, db_path: Path):
         self.db_path = Path(db_path)
@@ -100,7 +107,6 @@ class Queue:
         source_url: str,
         batch_id: str = "",
         capture_via: str = "xhr",
-        hint: dict | None = None,
         comments: list | None = None,
     ) -> str:
         """返回 created / queued / exists。
@@ -114,19 +120,10 @@ class Queue:
             row = c.execute("SELECT status FROM jobs WHERE note_id = ?", (note_id,)).fetchone()
             if row is None:
                 c.execute(
-                    "INSERT INTO jobs (note_id, batch_id, source_url, capture_via, hint,"
-                    " comments, status, attempts, last_error, shuffle_key, created_at, updated_at)"
-                    f" VALUES (?,?,?,?,?,?, 'queued', 0, '', {_RAND_SQL}, ?, ?)",
-                    (
-                        note_id,
-                        batch_id,
-                        source_url,
-                        capture_via,
-                        json.dumps(hint or {}, ensure_ascii=False),
-                        cjson,
-                        now,
-                        now,
-                    ),
+                    "INSERT INTO jobs (note_id, batch_id, source_url, capture_via, comments,"
+                    " status, attempts, last_error, shuffle_key, created_at, updated_at)"
+                    f" VALUES (?,?,?,?,?, 'queued', 0, '', {_RAND_SQL}, ?, ?)",
+                    (note_id, batch_id, source_url, capture_via, cjson, now, now),
                 )
                 return "created"
 
@@ -163,13 +160,11 @@ class Queue:
                 "UPDATE jobs SET status='processing', claimed_at=?, updated_at=? WHERE note_id=?",
                 (time.time(), store.now_iso(), row["note_id"]),
             )
-            d = dict(row)
+            d = _job_row(row)
             d["status"] = "processing"
-            d["hint"] = json.loads(d.get("hint") or "{}")
-            d["comments"] = json.loads(d.get("comments") or "[]")
             return d
 
-    def finish(self, note_id: str, attempts: int = 1) -> None:
+    def finish(self, note_id: str, attempts: int) -> None:
         self._update(note_id, "done", attempts, "")
 
     def fail(self, note_id: str, error: str, attempts: int, dead: bool = False) -> None:
@@ -222,7 +217,6 @@ class Queue:
             )
 
     def _update(self, note_id: str, status: str, attempts: int, error: str) -> None:
-        assert status in _STATUSES
         with self._conn() as c:
             c.execute(
                 "UPDATE jobs SET status=?, attempts=?, last_error=?, updated_at=? WHERE note_id=?",
@@ -234,12 +228,7 @@ class Queue:
     def get(self, note_id: str) -> dict | None:
         with self._conn() as c:
             row = c.execute("SELECT * FROM jobs WHERE note_id=?", (note_id,)).fetchone()
-            if not row:
-                return None
-            d = dict(row)
-            d["hint"] = json.loads(d.get("hint") or "{}")
-            d["comments"] = json.loads(d.get("comments") or "[]")
-            return d
+            return _job_row(row) if row else None
 
     def by_batch(self, batch_id: str) -> list[dict]:
         with self._conn() as c:
@@ -256,7 +245,7 @@ class Queue:
             out = {s: 0 for s in _STATUSES}
             for r in rows:
                 out[r["status"]] = r["n"]
-            out["total"] = sum(v for k, v in out.items() if k != "total")
+            out["total"] = sum(out.values())
             return out
 
     def list_by_status(self, status: str, limit: int = 200) -> list[dict]:

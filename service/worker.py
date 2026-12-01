@@ -8,14 +8,18 @@ from __future__ import annotations
 
 import threading
 import time
+from contextlib import ExitStack
 from pathlib import Path
-from typing import Callable
+from typing import TYPE_CHECKING, Callable
 from urllib.parse import parse_qs, urlparse
 
 from . import __version__, classifier, detail, downloader, ocr, pacing, store
 from .detail import SiteRestricted
 from .config import Config
 from .queue import Queue
+
+if TYPE_CHECKING:
+    from .browser import BrowserFetch
 
 
 def session_stop_notice(
@@ -37,26 +41,20 @@ def session_stop_notice(
     return "\n".join(lines)
 
 
-class PermanentFailure(Exception):
-    """重试无意义的失败（无 token、缺正文结构）。直接记 invalid。"""
+def _query_param(url: str, key: str, default: str) -> str:
+    try:
+        vals = parse_qs(urlparse(url).query).get(key) or []
+    except ValueError:
+        return default
+    return vals[0] if vals else default
 
 
 def token_of(url: str) -> str:
-    try:
-        q = parse_qs(urlparse(url).query)
-    except ValueError:
-        return ""
-    vals = q.get("xsec_token") or []
-    return vals[0] if vals else ""
+    return _query_param(url, "xsec_token", "")
 
 
 def source_of(url: str) -> str:
-    try:
-        q = parse_qs(urlparse(url).query)
-    except ValueError:
-        return "pc_user"
-    vals = q.get("xsec_source") or []
-    return vals[0] if vals else "pc_user"
+    return _query_param(url, "xsec_source", "pc_user")
 
 
 class Pipeline:
@@ -96,12 +94,12 @@ class Pipeline:
 
     def capability_tag(self, media_channel: str = "") -> str:
         """写进 pipeline_version。目的是日后能回答"这批 meta 是在什么条件下生成的"。"""
-        o = ocr.backend() if self.ocr_ok else "none"
-        l = self.llm_cfg.model if self.llm_cfg.configured else "none"
+        ocr_name = ocr.backend() if self.ocr_ok else "none"
+        llm_model = self.llm_cfg.model if self.llm_cfg.configured else "none"
         # 抓取方式要记：匿名与浏览器取到的正文完整性不同，日后比对数据时
         # 不看这一位就分不清"这批为什么没有正文"。
-        f = "browser" if self.fetcher else "anon"
-        tag = f"{__version__};ocr={o};llm={l};fetch={f}"
+        fetch_mode = "browser" if self.fetcher else "anon"
+        tag = f"{__version__};ocr={ocr_name};llm={llm_model};fetch={fetch_mode}"
         # 图片通道单独记：403 降级前后取图方式不同，日后归因 403 与防盗链
         # 要看这一位。没有图片（视频笔记、取数失败）时不加这个段。
         if media_channel:
@@ -117,9 +115,11 @@ class Pipeline:
         capture_via: str = "xhr",
         comments: list | None = None,
     ) -> dict:
-        """处理一篇。返回 {status, reason}。不抛异常——异常一律转成 invalid/partial。
+        """处理一篇。返回 {status, reason[, soft]}。
 
-        理由：worker 是长跑循环，一个坏样本不该让整条流水线停住。
+        invalid 带 `soft=True` 表示"通道没拿到正文"，供上层判断连续软失败。
+        单篇失败一律转成 invalid/partial；只有风控（SiteRestricted）照抛，
+        由上层停机——那是环境变了，不是这篇的问题。
         """
         if store.is_done(self.cfg.raw_dir, note_id):
             return {"status": "skipped", "reason": "已存在"}
@@ -132,15 +132,17 @@ class Pipeline:
 
         try:
             html = self._fetch(note_id, token, source_of(source_url))
-        except PermanentFailure as e:
-            return self._write_invalid(note_id, source_url, capture_via, str(e))
         except detail.NoteUnavailable as e:
             # 单条不可浏览（token 过期/已删除/300031）。不是环境问题：
             # 记 invalid 等下一次采集拿到新 token 时由 enqueue 复活，
             # 绝不能进 _soft_fails——那会把整个会话判成被风控。
             return self._write_invalid(note_id, source_url, capture_via, f"笔记不可浏览（{e}）")
         except detail.DetailError as e:
-            return self._write_invalid(note_id, source_url, capture_via, f"详情抓取失败: {e}")
+            # soft=True：通道没拿到正文（区别于这条笔记本身不可浏览），
+            # 连着几条就说明环境在变。
+            return self._write_invalid(
+                note_id, source_url, capture_via, f"详情抓取失败: {e}", soft=True
+            )
 
         if detail.is_dead_page(html):
             return self._write_invalid(note_id, source_url, capture_via, "页面为不可浏览态（删除/私密/token 失效）")
@@ -186,7 +188,7 @@ class Pipeline:
         capture_via: str,
         p: dict,
         html: str,
-        comments: list | None = None,
+        comments: list | None,
     ) -> dict:
         root = self.cfg.raw_dir
         ndir = store.note_dir(root, note_id)
@@ -238,37 +240,36 @@ class Pipeline:
                 partial_reasons.append(f"{len(bad_list)}/{len(p['images'])} 张图片下载失败")
 
         # ---- OCR
+        # OCR 整体不可用是环境问题，不是这篇的问题。记在 pipeline_version 里，
+        # 不把每一条都打成 partial —— 否则 partial 就失去筛选意义了。
         ocr_blocks: list[tuple[str, str]] = []
         ocr_written = 0
-        if p["note_type"] != "video" and ok_imgs:
-            if self.ocr_ok:
-                ocr_blocks, note = ocr.run(ok_imgs)
-                ocr_written = store.write_ocr_text(root, note_id, ocr_blocks)
-                if note:
-                    partial_reasons.append(note)
-                if ocr_written == 0 and not note:
-                    # 纯照片笔记本来就没有字，这不叫缺陷。以前这里记 partial，
-                    # 结果大量正常笔记被标成 partial，真正该看的缺口反而被淹没。
-                    # 留一行日志就够——要查有没有漏字，看 ocr_text.md 在不在。
-                    self._log(
-                        f"  {note_id} OCR 未识别出文字（{len(ok_imgs)} 张图，可能是纯照片）"
-                    )
-            else:
-                # OCR 整体不可用是环境问题，不是这篇的问题。记在 pipeline_version 里，
-                # 不把每一条都打成 partial —— 否则 partial 就失去筛选意义了。
-                pass
+        if p["note_type"] != "video" and ok_imgs and self.ocr_ok:
+            ocr_blocks, note = ocr.run(ok_imgs)
+            ocr_written = store.write_ocr_text(root, note_id, ocr_blocks)
+            if note:
+                partial_reasons.append(note)
+            if ocr_written == 0 and not note:
+                # 纯照片笔记本来就没有字，这不叫缺陷。以前这里记 partial，
+                # 结果大量正常笔记被标成 partial，真正该看的缺口反而被淹没。
+                # 留一行日志就够——要查有没有漏字，看 ocr_text.md 在不在。
+                self._log(
+                    f"  {note_id} OCR 未识别出文字（{len(ok_imgs)} 张图，可能是纯照片）"
+                )
         elif p["note_type"] == "video":
             store.write_ocr_text(root, note_id, [])  # 确保不残留上一轮的 ocr_text.md
 
-        # ---- 分类
+        # ---- 归类
+        # 落的是「主题」（taxonomy 词表里的固定词），大类由下游查表得出，
+        # 所以这里不需要也不该去猜大类——采集时它还没被人确认。
         ocr_text = "\n".join(t for _, t in ocr_blocks)
         if self.llm_cfg.configured:
             payload = classifier.build_input(
                 p["title"], p["desc"], p["tags"], ocr_text, p["note_type"]
             )
-            cat, conf, model_note = classifier.suggest(self.llm_cfg, payload)
+            topic, conf, model_note = classifier.suggest(self.llm_cfg, payload)
         else:
-            cat, conf, model_note = "", "low", "unconfigured"
+            topic, conf, model_note = "", "low", "unconfigured"
 
         # ---- 评论
         # 评论只能被动拿到（详情页 HTML 里没有，要走独立分页接口，一期不去要）。
@@ -279,12 +280,13 @@ class Pipeline:
             comment_count = store.write_comments(root, note_id, comments)
 
         # ---- meta
+        # 只统计成功取到的那几张。写成集合全等会把「部分图降级、部分图全失败」
+        # 判成空（{"browser","none"} 谁也不等于），而这一段的存在理由正是归因 403。
         used = set(media_channels)
-        media_channel = (
-            "browser" if used == {"browser"}
-            else "mixed" if used == {"direct", "browser"}
-            else "direct" if "direct" in used else ""
-        )
+        if "browser" in used:
+            media_channel = "mixed" if "direct" in used else "browser"
+        else:
+            media_channel = "direct" if "direct" in used else ""
         meta = store.new_meta(
             note_id, source_url, capture_via, self.capability_tag(media_channel)
         )
@@ -303,7 +305,7 @@ class Pipeline:
                 "content_hash": store.content_hash(p["title"], p["desc"]),
                 "source_status": "partial" if partial_reasons else "ok",
                 "media": media,
-                "system_suggest_category": cat,
+                "system_suggest_category": topic,
                 "system_suggest_confidence": conf,
                 "system_suggest_model": model_note,
                 "system_suggest_at": store.now_iso() if model_note != "unconfigured" else "",
@@ -316,7 +318,8 @@ class Pipeline:
 
         self._log(
             f"  {note_id} → {meta['source_status']} "
-            f"({p['note_type']}, {len(media)} 媒体, ocr={ocr_written} 段, cat={cat or '-'}/{conf})"
+            f"({p['note_type']}, {len(media)} 媒体, ocr={ocr_written} 段, "
+            f"topic={topic or '-'}/{conf})"
         )
         return {
             "status": meta["source_status"],
@@ -324,11 +327,16 @@ class Pipeline:
             "note_type": p["note_type"],
         }
 
-    def _write_invalid(self, note_id: str, source_url: str, capture_via: str, reason: str) -> dict:
+    def _write_invalid(
+        self, note_id: str, source_url: str, capture_via: str, reason: str, soft: bool = False
+    ) -> dict:
         """抓不到也建目录、也写 meta。
 
         保留占位是为了让"这篇我赞过，但现在打不开了"这件事本身可见；
         直接不落盘的话，它下次还会被扫到、再被请求一次，纯属重复暴露。
+
+        `soft` 走机器字段而不是靠 reason 的字面量判断：文案随时可能被改写，
+        一旦改写，连续软失败的停机机制就会静默失效。
         """
         root = self.cfg.raw_dir
         old = store.read_meta(root, note_id)
@@ -337,7 +345,7 @@ class Pipeline:
         meta = store.merge_preserving_human(old, meta)
         store.write_meta(root, note_id, meta)
         self._log(f"  {note_id} → invalid（{reason}）")
-        return {"status": "invalid", "reason": reason}
+        return {"status": "invalid", "reason": reason, "soft": soft}
 
     def _archive_only(self, note_id: str, html: str, source_url: str, capture_via: str) -> None:
         try:
@@ -373,7 +381,7 @@ class Pipeline:
             return True
 
         st = res["status"]
-        if st == "invalid" and str(res.get("reason", "")).startswith("详情抓取失败"):
+        if res.get("soft"):
             # 连着几篇都读不到正文，说明不是这几篇的问题，是环境在变。
             # 主动停机比等着被转到验证页好：前者只是慢，后者账号被标记。
             self._soft_fails += 1
@@ -404,16 +412,20 @@ class Pipeline:
 
 
 class WorkerThread(threading.Thread):
-    def __init__(self, pipeline: Pipeline, poll_interval: float = 1.0, log=print):
+    def __init__(
+        self, pipeline: Pipeline, poll_interval: float = 1.0, log=print, *,
+        browser: BrowserFetch | None = None,
+    ):
         super().__init__(name="xhs-worker", daemon=True)
         self.pipeline = pipeline
+        self.browser = browser
         self.poll_interval = poll_interval
-        self._stop = threading.Event()
+        self._stop_event = threading.Event()
         self._log = log
         self.processed = 0
 
     def stop(self) -> None:
-        self._stop.set()
+        self._stop_event.set()
 
     def run(self) -> None:
         self._log("[worker] 启动，串行消费队列")
@@ -424,31 +436,46 @@ class WorkerThread(threading.Thread):
         except Exception as e:
             # 回收失败不该挡住整个消费者；残留仍可手工 revive/requeue。
             self._log(f"[worker] 回收 processing 残留失败: {e!r}")
-        while not self._stop.is_set():
-            try:
-                did = self.pipeline.run_once()
-            except SiteRestricted as e:
-                # 风控不是普通异常：继续跑只会把登录态标记得更重。
-                # 停机而不是空转，把决定权交回给人（冷却后再启动）。
-                self._log(f"[worker] 风控中断，已停止消费: {e}")
-                self._stop.set()
-                return
-            except Exception as e:
-                self._log(f"[worker] 循环异常: {e!r}")
-                did = False
-            if did:
-                self.processed += 1
-                budget = pacing.session_budget_minutes()
-                if budget and pacing.elapsed_minutes() >= budget:
-                    notice = session_stop_notice(
-                        self.processed,
-                        self.pipeline.queue.stats(),
-                        pacing.elapsed_minutes(),
-                        budget,
-                    )
-                    self._log("[worker] 会话到点，停止消费。\n" + notice)
-                    self._stop.set()
+        browser_ready = False
+        with ExitStack() as session:
+            while not self._stop_event.is_set():
+                if self.browser is not None and not browser_ready:
+                    try:
+                        browser_ready = session.enter_context(self.browser.session())
+                    except OSError as exc:
+                        self._log(f"[worker] 无法锁定 Chrome 配置目录，停止消费：{exc}")
+                        return
+                    if not browser_ready:
+                        session.close()
+                        self._stop_event.wait(self.poll_interval)
+                        continue
+                try:
+                    did = self.pipeline.run_once()
+                except SiteRestricted as e:
+                    # 风控不是普通异常：继续跑只会把登录态标记得更重。
+                    # 停机而不是空转，把决定权交回给人（冷却后再启动）。
+                    self._log(f"[worker] 风控中断，已停止消费: {e}")
+                    self._stop_event.set()
                     return
-                continue
-            self._stop.wait(self.poll_interval)
+                except Exception as e:
+                    self._log(f"[worker] 循环异常: {e!r}")
+                    did = False
+                if did:
+                    self.processed += 1
+                    budget = pacing.session_budget_minutes()
+                    elapsed = pacing.elapsed_minutes()
+                    if budget and elapsed >= budget:
+                        notice = session_stop_notice(
+                            self.processed,
+                            self.pipeline.queue.stats(),
+                            elapsed,
+                            budget,
+                        )
+                        self._log("[worker] 会话到点，停止消费。\n" + notice)
+                        self._stop_event.set()
+                        return
+                    continue
+                session.close()
+                browser_ready = False
+                self._stop_event.wait(self.poll_interval)
         self._log("[worker] 停止")

@@ -2,7 +2,7 @@
 
 小红书网页版的「赞过」不能搜索，图片里的字搜不到，也导不出来。这个项目在本机跑一条流水线，把赞过的笔记抓成正文、原图和 OCR 文本，给每条素材附一个分类建议。最终分类由人填。
 
-**v1.1.0 已发布，v2.x 系列代码已合入 main、待发版。** 真实账号采集 812 条（含增量重跑），全量测试在 ubuntu 和 macOS 上通过。仓库不含采集数据，登录态和素材都留在本机。
+**当前版本 v2.2.1。** 真实账号在两轮增量验收中将临时库从 812 条增至 814 条，重跑新增 0 条。离线测试由 Ubuntu 和 macOS 的 CI 覆盖。仓库不含采集数据。原始归档和登录态保存在本机。启用 LLM 功能时，标题、正文和 OCR 文本会发送至配置的模型服务。
 
 它能做什么：
 
@@ -14,12 +14,16 @@
 ## 🚀 快速开始
 
 ```bash
-pip install -r requirements.txt    # 唯一必需依赖：Playwright，驱动本机已装好的 Chrome
-python3 -m service serve           # 启动本地服务（另开一个终端跑下一条）
-python3 -m service capture         # Chrome 自己弹出，登录、进赞过页、自动下滑
+python3 -m pip install -r requirements.txt  # Python 3.10+，使用本机已安装的 Chrome
+python3 -m service serve --no-llm         # 启动采集应用，仅归档到本地
+# 另开一个终端，在同一项目目录运行
+python3 -m service capture               # 浏览器按需扫码登录，自动采集赞过列表
+python3 -m service stats                 # 等 queued 和 processing 都变为 0
+python3 -m service db import             # 导入 data/state/library.sqlite，增量可重复执行
+python3 -m service db search "关键词"
 ```
 
-第一次运行会停在登录页，扫一次码。登录态存在 `data/browser-profile/`，之后复用。关掉浏览器窗口后服务继续处理队列。中途停止不会丢进度，队列在 `data/state/queue.sqlite`。结果在 `data/raw/note_{id}/`。
+第一次运行会停在登录页，扫一次码。登录态存在 `data/browser-profile/`，之后复用。采集窗口关闭后，服务才会打开 Chrome 处理队列。待队列跑空后，服务会释放 Chrome，可直接再次运行 `capture`。详情正在处理时，`capture` 会提示稍后重试。中途停止不会丢进度，队列在 `data/state/queue.sqlite`。原始素材在 `data/raw/note_{id}/`。数据目录默认在项目根目录的 `data/`，也可用绝对路径 `PIPE_DATA_DIR` 指定，所有终端应使用同一个目录。
 
 ```bash
 python3 -m service capture --idle 5          # 连续 5 轮无新条目才算到底（默认 3）
@@ -49,7 +53,7 @@ $ python3 -m service stats
 pip install -r requirements-ocr.txt     # 图片 OCR：macOS Vision 优先，PaddleOCR 兜底
 ```
 
-LLM 默认走 ChatGPT 会员登录，不需要 key：`python3 -m service llm login`，再用 `llm models` 选一个 slug 设为 `PIPE_LLM_MODEL`。要用自己的 key 见下文「一键流水线」一节。
+需要自动分类时，去掉 `serve --no-llm` 的 `--no-llm`。LLM 默认走 ChatGPT 会员登录，不需要 key：`python3 -m service llm login`，再用 `llm models` 选一个 slug 设为 `PIPE_LLM_MODEL`。要用自己的 key 见下文「一键流水线」一节。
 
 ## 🏷️ 分类
 
@@ -148,7 +152,8 @@ python3 -m service summary build --vault ~/Documents/Obsidian/小红书 --apply 
 **1）ChatGPT 会员（默认）**——不用申请 API key，用你已有的 ChatGPT 账号额度（OpenAI 官方 Sign in with ChatGPT）：
 
 ```bash
-python3 -m service llm login                 # 浏览器里用 ChatGPT 账号授权一次
+python3 -m service llm login                 # 前台监听本地回调并打开浏览器，授权完自动完成
+python3 -m service llm login --no-browser    # 终端里只打印地址、不开浏览器时用
 python3 -m service llm models                # 查这个账号可用的模型 slug
 export PIPE_LLM_MODEL=上面查到的某个 slug
 ```
@@ -162,7 +167,20 @@ export PIPE_LLM_API_KEY=你的key
 export PIPE_LLM_MODEL=模型名
 ```
 
-凭据只存本机 `data/state/chatgpt_auth.json`（权限 0600），不进仓库、不进日志。运行 `python3 -m service llm status` 可查登录状态。会员通道走官方 Responses API，不支持调温度参数，图像生成等能力也用不上——写稿只需要文本，不受影响。
+凭据只存本机 `data/state/chatgpt_auth.json`（权限 0600），不进仓库、不进日志。运行 `python3 -m service llm status` 可查本地授权状态。访问令牌将过期时，下一次模型请求会自动续期。会员通道走官方 Responses API，不支持调温度参数，图像生成等能力也用不上——写稿只需要文本，不受影响。
+
+默认登录会先启动本地回调监听再打开浏览器，只占当前这一个前台命令，不开后台任务；授权成功后命令自动结束。
+
+只有显式用 `--no-wait` 时才不监听。那种模式下浏览器跳回会显示「无法访问此网站」，把地址栏完整地址贴回来补完即可，不用重新授权：
+
+```bash
+python3 -m service llm login --no-wait
+python3 -m service llm login --callback-url 'http://127.0.0.1:端口/auth/callback?code=...&state=...'
+```
+
+授权链接和 PKCE 状态按 `state` 分别落盘；必须用发起那条链接时生成的本机状态补完，不能用另一套代码或另一条链接的回调地址。
+
+授权状态保存在本机，只在这一次、这台机器上有效；`code` 用过一次即作废。会员通道走官方 Responses API，不支持调温度参数——写稿只需要文本，不受影响。
 
 配置好后：
 
@@ -170,11 +188,11 @@ export PIPE_LLM_MODEL=模型名
 python3 -m service run --all --vault ~/Documents/Obsidian/小红书
 ```
 
-`--all` 表示全选大类，省掉逐行勾选；想自己选就先跑 `select`，去掉 `--all`。`--dry-run` 只跑到分包，不调 LLM、不写盘。`--from 4` 从第 4 步续跑（分类和分包已完成时用），`--rebuild` 整库重建。
+`--all` 表示全选大类，省掉逐行勾选；想自己选就先跑 `select`，去掉 `--all`。`--dry-run` 会导入 SQLite 并更新本地分包，跳过自动分类和写稿，也不写 Obsidian。`--from 4` 从第 4 步续跑（分类和分包已完成时用），`--rebuild` 整库重建。
 
 两个步骤人必须参与，代码不代劳：首次 Chrome 扫码登录，以及 md 里 `## 我的补充` 段的内容。
 
-没配 LLM 时 `run` 会在写稿前退出，说清楚缺什么；前几步的产物保留，配好后 `run --from 4` 接着跑，不会重复烧 token。写稿按主题出正文，每个 `note_id` 都要在来源索引里出现，漏了重试一次仍不过就不写盘；一个主题失败不影响其他主题。
+没配 LLM 时 `run` 会在写稿前退出，说清楚缺什么；前几步的产物保留，配好后 `run --from 4` 接着跑，不会重复烧 token。写稿按主题出正文，每个 `note_id` 都要在来源索引里出现，漏了重试一次仍不过就保留旧草稿。其他主题会继续写稿。只要有主题写稿失败，命令会列出失败并以非零退出，保留成功草稿，修正后可从 `--from 4` 继续写入知识库。修改原文、OCR 或素材分组会使相关草稿重写。旧版无输入指纹的草稿会在下次正式写稿时更新一次。
 
 类目体系默认用仓库里的 `templates/topic_map.json`，不合用就在 `data/derived/topic_map.json` 写自己的版本覆盖，不用改代码。
 
@@ -248,7 +266,7 @@ pre-commit install
 
 ## 💡 设计取舍
 
-采集端只捡 ID 和 token，不解析正文，这样前端改版最多影响一条挖掘规则。列表读页面自己发出的接口响应，不自己发请求、不造签名、不依赖 DOM 类名。正文由同一个浏览器导航后从运行时 `__INITIAL_STATE__` 取。匿名 GET 和 Playwright 的 `context.request` 都拿不到正文，前者返回空壳，后者 TLS 指纹不是 Chrome 的，会被 `ECONNRESET` 重置。
+采集端只捡 ID 和 token，不解析正文，这样前端改版最多影响一条挖掘规则。列表只读页面自己的赞过列表响应，不自己发请求、不造签名、不依赖 DOM 类名。正文由同一个浏览器导航后从运行时 `__INITIAL_STATE__` 取。匿名 GET 和 Playwright 的 `context.request` 都拿不到正文，前者返回空壳，后者 TLS 指纹不是 Chrome 的，会被 `ECONNRESET` 重置。
 
 节奏限的是速率，不是间隔。速率 = 1/(延时 + 处理时间)，处理变快时固定间隔会被吞掉。两条通道分开限速：
 
@@ -278,10 +296,10 @@ pre-commit install
 | --- | --- | --- |
 | v1.0.0 | 采集 → 解析 → 媒体下载 → OCR → 分类建议 → 人工闸门。真实账号 806 条全量归档 | 已发布（2026-11-29） |
 | v1.1.0 | OCR 质量测量、分类抽检与补跑、图片浏览器通道、`processing` 回收、CI | 已发布（2026-11-29） |
-| v2.0.0 | 汇总入库（多目标映射 + 每目录索引 + 增量冲突），可选视频 ASR | 汇总入库已实现，视频 ASR 仍可选 |
-| v2.1.0 | 一条命令跑完入库→分类→分包→写稿→组装，类目模板，终端步骤提示 | 代码已合入 main，待发版 |
-| v2.2.0 | ChatGPT 会员登录作为第二种 LLM 接入方式（官方 SIWC + Responses） | 代码已合入 main，待发版 |
-| v2.2.1 | 默认走 ChatGPT 会员模式，api key 改为显式切换；采集与 worker 抢浏览器 profile 时自动重试 | 代码已合入 main，待发版 |
+| v2.0.0 | 汇总入库（多目标映射 + 每目录索引 + 增量冲突），可选视频 ASR | 汇总入库随 v2.2.1 交付，视频 ASR 仍可选 |
+| v2.1.0 | 一条命令跑完入库→分类→分包→写稿→组装，类目模板，终端步骤提示 | 随 v2.2.1 交付 |
+| v2.2.0 | ChatGPT 会员登录作为第二种 LLM 接入方式（官方 SIWC + Responses） | 随 v2.2.1 交付 |
+| v2.2.1 | 默认走 ChatGPT 会员模式，api key 改为显式切换；采集与 worker 串行使用 Chrome 配置；刷新凭据、重导与汇总保护 | 当前版本 |
 
 想加东西先开 Issue 说清场景与理由，讨论后再动手，不要直接提实现好的 PR。
 

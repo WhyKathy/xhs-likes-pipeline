@@ -1,19 +1,8 @@
-"""命令行入口。
+"""命令行入口。完整子命令与参数见 `python -m service --help`。
 
-    python -m service serve      # 启动服务（默认）
-    python -m service doctor     # 环境自检
-    python -m service stats      # 队列统计
-    python -m service dead       # 列出失效条目
-    python -m service revive     # 重新排队失效条目
-    python -m service refetch    # 重新排队「已完成但媒体没落全」的条目
-    python -m service reparse    # 用存档 HTML 重新解析（改了解析规则后回填）
-    python -m service probe URL  # 匿名抓一条笔记，诊断卡在哪一步（不写数据）
-    python -m service capture    # 开浏览器扫码登录，自动采集赞过页
-    python -m service db import  # 把 data/raw 导入源数据库（可重复执行）
-    python -m service db show ID # 看单篇原文与字段
-    python -m service select     # 勾选哪些大类汇总进知识库
-    python -m service summary build --vault PATH --apply  # 把正文草稿组装进知识库
-    python -m service run --all --vault PATH  # 一条命令跑完：入库→分类→分包→写稿→入库
+最常用的两条：
+    python -m service run --all --vault PATH   # 一条命令跑完：入库→分类→分包→写稿→入库
+    python -m service llm login                # 用 ChatGPT 会员登录（免 API key）
 """
 
 from __future__ import annotations
@@ -103,7 +92,7 @@ def cmd_serve(args) -> int:
     save_port(cfg, port)
     serve_in_thread(httpd)
 
-    worker = WorkerThread(pipe, poll_interval=args.poll, log=_log)
+    worker = WorkerThread(pipe, poll_interval=args.poll, log=_log, browser=fetcher)
     worker.start()
 
     _banner(cfg, port)
@@ -126,8 +115,6 @@ def cmd_serve(args) -> int:
         httpd.shutdown()
         worker.stop()
         worker.join(timeout=5)
-        if fetcher is not None:
-            fetcher.close()
         print(f"[shutdown] 本次处理 {worker.processed} 条；队列残留 {queue.stats()}", flush=True)
     return 0
 
@@ -213,7 +200,7 @@ def cmd_doctor(args) -> int:
     llm = classifier.load_config(cfg.state_dir)
     if llm.mode == "chatgpt":
         st = siwc.status(cfg.state_dir)
-        state = "已登录" if st["logged_in"] else "未登录，跑 python3 -m service llm login"
+        state = _llm_auth_label(st)
         print(f"LLM         chatgpt 模式｜{state}｜模型 {llm.model or '未指定'}")
     else:
         print(f"LLM         {llm.model if llm.configured else '未配置（分类建议将为空）'}")
@@ -539,10 +526,6 @@ def cmd_select(args) -> int:
         _print_selection(rows)
         return 0
 
-    if args.all and args.none:
-        print("✗ --all 与 --none 只能选一个")
-        return 2
-
     if args.all or args.none:
         for r in rows:
             r["入库"] = selection.YES if args.all else selection.NO
@@ -600,10 +583,18 @@ def _print_selection(rows: list[dict]) -> None:
 def cmd_llm_login(args) -> int:
     cfg = Config().ensure()
     try:
-        st = siwc.login(cfg.state_dir, open_browser=not args.no_browser)
+        if getattr(args, "callback_url", None):
+            st = siwc.login_from_callback(cfg.state_dir, args.callback_url)
+        else:
+            st = siwc.login(cfg.state_dir, open_browser=not args.no_browser,
+                            wait=args.wait)
     except siwc.SIWCError as e:
         print(f"✗ {e}")
         return 1
+    if st is None:
+        print("--no-wait 模式：授权地址与 PKCE 状态已保存在本机；完成浏览器授权后，")
+        print("把地址栏的完整地址用 --callback-url 贴回来即可完成登录。")
+        return 0
     print(f"已登录｜套餐额度：{'可用' if st['plan_allowed'] else '未授权'}")
     print(f"凭据：{st['path']}（权限 0600，不进仓库）")
     if not st["model"]:
@@ -627,13 +618,19 @@ def cmd_llm_models(args) -> int:
     return 0
 
 
+def _llm_auth_label(st: dict) -> str:
+    if st["needs_refresh"]:
+        return "已保存授权，下次请求自动续期"
+    return "已登录" if st["logged_in"] else "尚无可用授权"
+
+
 def cmd_llm_status(args) -> int:
     cfg = Config().ensure()
     llm = classifier.load_config(cfg.state_dir)
     st = siwc.status(cfg.state_dir)
     print(f"模式        {llm.mode}")
-    print(f"登录        {'已登录' if st['logged_in'] else '未登录'}")
-    print(f"套餐额度    {'可用' if st['plan_allowed'] else '未授权'}")
+    print(f"登录        {_llm_auth_label(st)}")
+    print(f"套餐授权    {'已授予' if st['plan_allowed'] else '未授权'}")
     print(f"模型        {llm.model or '未指定'}")
     print(f"凭据        {st['path']}")
     return 0
@@ -829,6 +826,11 @@ def main(argv: list[str] | None = None) -> int:
     ls = pl.add_subparsers(dest="llm_cmd")
     li = ls.add_parser("login", help="用 ChatGPT 账号登录，授权会员额度")
     li.add_argument("--no-browser", action="store_true", help="不自动开浏览器，只打印授权地址")
+    li.add_argument("--callback-url", help="回调没接住时，贴回浏览器地址栏的完整授权地址")
+    li.add_argument("--wait", dest="wait", action="store_true", default=True,
+                    help=argparse.SUPPRESS)
+    li.add_argument("--no-wait", dest="wait", action="store_false",
+                    help="不启动本地回调监听，只生成地址并手动贴回；默认会在前台监听直到授权完成")
     li.set_defaults(func=cmd_llm_login)
     lm = ls.add_parser("models", help="列出当前账号可用的模型 slug")
     lm.set_defaults(func=cmd_llm_models)
@@ -838,7 +840,7 @@ def main(argv: list[str] | None = None) -> int:
     rn = sub.add_parser("run", help="一条命令跑完：入库→分类→分包→写稿→组装")
     rn.add_argument("--vault", help="知识库根目录，也可用环境变量 XHS_VAULT")
     rn.add_argument("--all", action="store_true", help="勾选全部大类，省掉人工勾选")
-    rn.add_argument("--dry-run", action="store_true", help="只跑到分包，不调 LLM、不写盘")
+    rn.add_argument("--dry-run", action="store_true", help="更新入库和分包，跳过模型调用及 Obsidian 写入")
     rn.add_argument("--from", dest="from_step", type=int, default=0, metavar="步号",
                     help="从第几步续跑（0–5），前面跳过")
     rn.add_argument("--rebuild", action="store_true", help="第 1 步整库重建（默认增量）")

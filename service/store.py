@@ -1,20 +1,22 @@
 """存储层：目录约定、meta 原子写、字段校验。
 
-这一层是整个流水线的契约中心。它只做三件事：
-  1. 决定文件落在哪（目录布局）
-  2. 保证写入不会产生半个文件（原子写）
-  3. 拒绝不合法的字段（校验前置于落盘）
+这一层是整个流水线的契约中心：文件落在哪（目录布局）、写入不会产生半个
+文件（原子写）、不合法的字段不落盘（校验前置于落盘），以及按约定格式写
+正文 / OCR / 评论 / 原始 HTML 这些附属文件。
 
 不删除任何已有素材：抓取失败只改 source_status，目录保留。
 """
 
 from __future__ import annotations
 
+import errno
+import gzip
 import hashlib
 import json
 import os
 import re
 import tempfile
+from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -80,8 +82,8 @@ def validate_target(target: str) -> str:
             raise ValidationError(f"迁移目标含空路径段: {target!r}")
         if p != p.strip():
             raise ValidationError(f"路径段首尾不允许空格: {target!r}")
-        if p in (".", ".."):
-            raise ValidationError(f"迁移目标含 . 或 ..: {target!r}")
+        if p == ".":
+            raise ValidationError(f"迁移目标含 . 路径段: {target!r}")
     return t
 
 
@@ -116,7 +118,35 @@ def images_dir(root: Path, note_id: str) -> Path:
     return note_dir(root, note_id) / "images"
 
 
-def atomic_write_text(path: Path, text: str, encoding: str = "utf-8") -> None:
+@contextmanager
+def file_lock(path: Path, *, blocking: bool = True):
+    """Lock a stable on-disk path across processes. Keep the file after unlocking."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with os.fdopen(os.open(path, os.O_CREAT | os.O_RDWR, 0o600), "r+b") as lock:
+        try:
+            if os.name == "nt":
+                import msvcrt
+
+                mode = msvcrt.LK_LOCK if blocking else msvcrt.LK_NBLCK
+                msvcrt.locking(lock.fileno(), mode, 1)
+            else:
+                import fcntl
+
+                mode = fcntl.LOCK_EX if blocking else fcntl.LOCK_EX | fcntl.LOCK_NB
+                fcntl.flock(lock.fileno(), mode)
+        except OSError as exc:
+            if blocking or exc.errno not in (errno.EACCES, errno.EAGAIN):
+                raise
+            yield False
+            return
+        try:
+            yield True
+        finally:
+            if os.name == "nt":
+                msvcrt.locking(lock.fileno(), msvcrt.LK_UNLCK, 1)
+
+
+def _atomic_write(path: Path, data: str | bytes) -> None:
     """先写同目录临时文件再 os.replace。
 
     直接 open(w) 时若进程被杀，会留下半个文件；而半个 meta.json 比没有 meta.json 更糟 ——
@@ -126,25 +156,10 @@ def atomic_write_text(path: Path, text: str, encoding: str = "utf-8") -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp = tempfile.mkstemp(dir=str(path.parent), prefix=".tmp_", suffix=path.suffix)
     try:
-        with os.fdopen(fd, "w", encoding=encoding, newline="\n") as f:
-            f.write(text)
-            f.flush()
-            os.fsync(f.fileno())
-        os.replace(tmp, path)
-    except BaseException:
-        try:
-            os.unlink(tmp)
-        except OSError:
-            pass
-        raise
-
-
-def atomic_write_bytes(path: Path, data: bytes) -> None:
-    path = Path(path)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp = tempfile.mkstemp(dir=str(path.parent), prefix=".tmp_", suffix=path.suffix)
-    try:
-        with os.fdopen(fd, "wb") as f:
+        binary = isinstance(data, bytes)
+        mode = "wb" if binary else "w"
+        extra = {} if binary else {"encoding": "utf-8", "newline": "\n"}
+        with os.fdopen(fd, mode, **extra) as f:
             f.write(data)
             f.flush()
             os.fsync(f.fileno())
@@ -155,6 +170,14 @@ def atomic_write_bytes(path: Path, data: bytes) -> None:
         except OSError:
             pass
         raise
+
+
+def atomic_write_text(path: Path, text: str) -> None:
+    _atomic_write(path, text)
+
+
+def atomic_write_bytes(path: Path, data: bytes) -> None:
+    _atomic_write(path, data)
 
 
 def write_meta(root: Path, note_id: str, meta: dict) -> Path:
@@ -287,8 +310,10 @@ def write_ocr_text(root: Path, note_id: str, blocks: list[tuple[str, str]]) -> i
     usable = [(f, t) for f, t in blocks if t and t.strip()]
     if not usable:
         p = note_dir(root, note_id) / "ocr_text.md"
-        if p.exists():
+        try:
             p.unlink()  # 上一轮有、这一轮没识别出东西，删掉避免误导
+        except OSError:
+            pass
         return 0
     parts = []
     for i, (fname, text) in enumerate(usable, 1):
@@ -344,22 +369,12 @@ def pop_stashed_comments(state_dir: Path, note_id: str) -> list[dict]:
             pass
 
 
-def clear_stash(state_dir: Path, note_id: str) -> None:
-    p = comments_stash_path(state_dir, note_id)
-    try:
-        p.unlink()
-    except OSError:
-        pass
-
-
 def archive_html(root: Path, note_id: str, html: str) -> None:
     """存原始 HTML（gzip）。
 
     解析规则一定会改（小红书改版是常态），存下来就能就地重解析，
     不必重新请求 —— 重请求等于重新暴露一次风控特征。
     """
-    import gzip
-
     atomic_write_bytes(
         note_dir(root, note_id) / "detail.html.gz",
         gzip.compress(html.encode("utf-8"), compresslevel=6),
@@ -367,8 +382,6 @@ def archive_html(root: Path, note_id: str, html: str) -> None:
 
 
 def read_archived_html(root: Path, note_id: str) -> str | None:
-    import gzip
-
     p = note_dir(root, note_id) / "detail.html.gz"
     if not p.exists():
         return None

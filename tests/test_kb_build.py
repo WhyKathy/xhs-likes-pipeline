@@ -17,7 +17,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
 from tests import tmpdir  # noqa: E402
-from service import library, store  # noqa: E402
+from service import library, store, summary  # noqa: E402
 from tools import kb_build as kb  # noqa: E402
 
 
@@ -156,9 +156,16 @@ class SplitByTopicTest(unittest.TestCase):
         out, _ = kb.split_by_topic([item("a" * 24, "t", sub="")], self.tmap)
         self.assertEqual(list(out), [("AI与大模型", "AI 学习与工程")])
 
-    def test_unknown_sub_reported(self):
+    def test_topic_name_maps_to_itself(self):
+        """新数据落的就是词表主题名，没有别名可查，靠自映射落位。"""
+        out, unmapped = kb.split_by_topic([item("a" * 24, "t", sub="面经题库")], self.tmap)
+        self.assertEqual(list(out), [("AI与大模型", "面经题库")])
+        self.assertEqual(unmapped, [])
+
+    def test_unknown_sub_falls_back_to_default_and_is_reported(self):
+        """查不到不再丢进「未归类」，落该大类的 default，但仍报出来——它涨起来说明词表漏了。"""
         out, unmapped = kb.split_by_topic([item("a" * 24, "t", sub="没配过")], self.tmap)
-        self.assertEqual(list(out), [("AI与大模型", "未归类")])
+        self.assertEqual(list(out), [("AI与大模型", "AI 学习与工程")])
         self.assertEqual(unmapped, ["AI与大模型/没配过"])
 
 
@@ -262,7 +269,7 @@ class CheckCmdTest(unittest.TestCase):
         return (
             "---\ntype: xhs_summary\ntopic: AI与大模型/面经题库\n"
             "category: AI与大模型\nnotes: 2\n---\n"
-            f"{kb.GEN_BEGIN}\n# 面经题库\n\n{prose}\n\n## 来源\n\n{index}\n{kb.GEN_END}\n\n"
+            f"{summary.GEN_BEGIN}\n# 面经题库\n\n{prose}\n\n## 来源\n\n{index}\n{summary.GEN_END}\n\n"
             "<!-- manual:begin -->\n## 我的补充\n<!-- manual:end -->\n"
         )
 
@@ -306,6 +313,13 @@ class CheckCmdTest(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertIn("草稿 1", out)
         self.assertIn("加 --vault", out)
+
+    def test_draft_fingerprint_does_not_count_as_prose(self):
+        header = summary.DRAFT_INPUT.format(summary.sha256("fixture"))
+        self._write_draft(f"{header}\n" + "短正文" * 30 + "\n" + " ".join(self.ids))
+        code, out = self._run(with_vault=False)
+        self.assertEqual(code, 1)
+        self.assertIn("仅骨架", out)
 
     def test_nothing_written(self):
         code, out = self._run()

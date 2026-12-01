@@ -1,11 +1,12 @@
-"""详情页抓取与解析。
+"""详情页 HTML 解析：html in，dict out。
 
-依据（PRD §5.3 F1，有实测出处）：
-  笔记详情页 HTML 内嵌 `window.__INITIAL_STATE__`，路径
-  `note.noteDetailMap[note_id].note`，含 desc / imageList / type / tagList /
-  interactInfo / time / user。带 xsec_token 时匿名 GET 即可取，不需要 cookie 或签名。
+HTML 内嵌 `window.__INITIAL_STATE__`，路径 `note.noteDetailMap[note_id].note`，
+含 desc / imageList / type / tagList / interactInfo / time / user。解析是纯函数，
+可完全离线单测。
 
-因此这一层是纯函数式的：html in，dict out。不发请求的部分可以完全离线单测。
+注意：早期设想"带 xsec_token 匿名 GET 即可取正文"已被实测推翻——匿名请求只得到
+没有 note 节点的空壳。生产抓取一律走 BrowserFetch 的登录态；这里的 fetch_html
+仅保留给 probe 诊断和 --no-browser 排查路径。
 """
 
 from __future__ import annotations
@@ -14,7 +15,9 @@ import json
 import re
 import urllib.error
 import urllib.request
+from datetime import datetime
 from typing import Any
+from urllib.parse import parse_qs, quote, urlsplit
 
 DETAIL_URL = "https://www.xiaohongshu.com/explore/{note_id}?xsec_token={token}&xsec_source={source}"
 
@@ -48,10 +51,9 @@ _LOGIN_MARKERS = (
 class DetailError(Exception):
     """详情拿不到。retryable 决定 worker 是重试还是直接记 invalid。"""
 
-    def __init__(self, msg: str, retryable: bool = False, status: int | None = None):
+    def __init__(self, msg: str, retryable: bool = False):
         super().__init__(msg)
         self.retryable = retryable
-        self.status = status
 
 
 class SiteRestricted(Exception):
@@ -73,14 +75,9 @@ class NoteUnavailable(DetailError):
     &error_msg=当前笔记暂时无法浏览`，页面标题里根本没有验证字样。
     """
 
-    def __init__(self, msg: str, code: str = ""):
-        super().__init__(msg, retryable=False)
-        self.code = code
-
 
 def build_url(note_id: str, token: str, source: str = "pc_user") -> str:
-    from urllib.parse import quote
-
+    """token 整体编码：它本身可能带 + / = 这些会把 query 拆坏的字符。"""
     return DETAIL_URL.format(note_id=note_id, token=quote(token, safe=""), source=source)
 
 
@@ -107,7 +104,6 @@ def fetch_html(url: str, timeout: float = 20.0) -> str:
         raise DetailError(
             f"HTTP {e.code}",
             retryable=e.code in (408, 425, 429) or e.code >= 500,
-            status=e.code,
         ) from e
     except (urllib.error.URLError, TimeoutError, OSError) as e:
         raise DetailError(f"网络错误: {e}", retryable=True) from e
@@ -167,16 +163,28 @@ def extract_state(html: str) -> dict:
     except json.JSONDecodeError:
         pass
 
-    # 兜底：把 JS 字面量替换成 JSON 合法值。顺序要从长到短，避免 undefined 被拆坏。
+    # 兜底：把 JS 字面量替换成 JSON 合法值。
     fixed = re.sub(r"\bundefined\b", "null", blob)
     fixed = re.sub(r"\bNaN\b", "null", fixed)
     fixed = re.sub(r"\bInfinity\b", "null", fixed)
     fixed = _MAP_LIT.sub(_obj_to_pairs, fixed)
-    # 单引号与无引号键：只在 JSON.parse 失败后再试，能过就不用（避免误伤含引号的正文）
     try:
         return json.loads(fixed)
     except json.JSONDecodeError as e:
         raise DetailError(f"__INITIAL_STATE__ 无法解析: {e}", retryable=False) from e
+
+
+def replace_state(html: str, state_json: str) -> str:
+    """把 HTML 里的 __INITIAL_STATE__ 换成新值；原页没有就前置一段 script。
+
+    浏览器抓取拿到的是运行时对象，而 DOM 里的 script 是 SSR 直出的旧值（常常
+    没有 note 节点）。存档要用前者，替换规则属于这一层——不该让调用方去碰
+    正则的捕获组边界。
+    """
+    m = _STATE_RE.search(html or "")
+    if m:
+        return html[: m.start(1)] + state_json + html[m.end(1):]
+    return f"<script>window.__INITIAL_STATE__={state_json}</script>" + (html or "")
 
 
 def pick_note(state: dict, note_id: str) -> dict:
@@ -275,12 +283,6 @@ def image_urls(note: dict) -> list[str]:
     return out
 
 
-def video_cover(note: dict) -> str:
-    """视频封面。imageList 第一张通常就是封面。"""
-    urls = image_urls(note)
-    return urls[0] if urls else ""
-
-
 def video_master_url(note: dict) -> str:
     """视频直链（仅用于记录，一期不下载）。
 
@@ -330,8 +332,6 @@ def title_of(note: dict, desc: str) -> str:
 
 def publish_time(note: dict) -> str:
     """发布时间。time 是毫秒时间戳；个别页面给字符串。"""
-    from datetime import datetime
-
     raw = note.get("time")
     if isinstance(raw, (int, float)) and raw > 0:
         ts = raw / 1000 if raw > 1e11 else raw
@@ -367,9 +367,8 @@ def parse_detail(html: str, note_id: str) -> dict:
 
     images = image_urls(note)
     if ntype == "video":
-        # 视频只留封面一张。留全部 imageList 会让 media[] 与 ocr 顺序失去意义。
-        cover = video_cover(note)
-        images = [cover] if cover else []
+        # 视频只留封面一张（imageList 首张）。留全部会让 media[] 与 ocr 顺序失去意义。
+        images = images[:1]
 
     user = note.get("user") or {}
     title = title_of(note, desc)
@@ -411,8 +410,6 @@ def split_url(text: str) -> tuple[str, str, str]:
     APP 的"复制链接"给的是整段分享文案，链接夹在中间，所以不能假定输入就是一个 URL。
     token 缺失不报错——由调用方决定这算不算致命（探针要能诊断"缺 token"本身）。
     """
-    from urllib.parse import parse_qs, urlsplit
-
     raw = (text or "").strip()
     m = re.search(r"https?://[^\s\"'<>）)]+", raw)
     url = m.group(0) if m else raw

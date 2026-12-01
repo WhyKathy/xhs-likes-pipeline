@@ -12,17 +12,18 @@ import base64
 import hashlib
 import http.server
 import json
-import os
 import secrets
 import sys
-import threading
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
 import webbrowser
+from contextlib import contextmanager
 from pathlib import Path
+
+from . import store
 
 AUTHORIZE_URL = "https://auth.openai.com/api/accounts/authorize"
 TOKEN_URL = "https://auth.openai.com/api/accounts/oauth/token"
@@ -34,6 +35,7 @@ PLAN_SCOPE = "chatgpt.tokens.use.direct"
 AGENT_NAME = "xhs-likes-pipeline"
 DYNAMIC_CLIENT = "dynamic_agent_client"
 CRED_FILE = "chatgpt_auth.json"
+PENDING_FILE = "chatgpt_login_pending.json"
 
 USAGE_ERRORS = {
     "subscription_sharing_usage_limit_exceeded",
@@ -42,10 +44,8 @@ USAGE_ERRORS = {
 RELOGIN_ERRORS = {
     "invalid_grant", "invalid_refresh_token", "token_expired",
     "refresh_token_expired", "refresh_token_invalidated", "refresh_token_reused",
-    "invalid_client", "subscription_sharing_invalid_user",
 }
 MAX_TEXT = 16 * 1024 * 1024
-_lock = threading.Lock()
 
 
 class SIWCError(RuntimeError):
@@ -74,28 +74,82 @@ def load_creds(state_dir: Path) -> dict:
     return data if isinstance(data, dict) else {}
 
 
-def save_creds(state_dir: Path, data: dict) -> None:
-    """原子写；Unix 上权限 0600。凭据不进日志。"""
-    path = cred_path(state_dir)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(path.name + ".tmp")
-    tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
-    try:
-        os.chmod(tmp, 0o600)
-    except OSError:
-        pass  # Windows 没有 POSIX 权限，文件仍在本机私有目录
-    os.replace(tmp, path)
-    try:
-        os.chmod(path, 0o600)
-    except OSError:
-        pass
-
-
 def clear_creds(state_dir: Path) -> None:
+    creds = load_creds(state_dir)
+    identity = {key: creds[key] for key in ("client_id", "ext_agent_host_id", "model") if key in creds}
+    if identity:
+        save_creds(state_dir, identity)
+    else:
+        cred_path(state_dir).unlink(missing_ok=True)
+
+
+@contextmanager
+def _credential_lock(state_dir: Path):
+    """Keep token reads and writes serialized across CLI processes."""
     try:
-        cred_path(state_dir).unlink()
-    except FileNotFoundError:
-        pass
+        with store.file_lock(cred_path(state_dir).with_suffix(".lock")):
+            yield
+    except OSError:
+        raise SIWCError("无法访问本地 ChatGPT 凭据，请检查状态目录权限") from None
+
+
+def _pending_path(state_dir: Path, state: str = "") -> Path:
+    """按 state 分文件存：每条授权链接的 verifier 独立保留，不会被后一次覆盖。"""
+    name = f"{Path(PENDING_FILE).stem}_{state}.json" if state else PENDING_FILE
+    return Path(state_dir) / name
+
+
+def _atomic_write(path: Path, data: dict) -> None:
+    store.atomic_write_text(path, json.dumps(data, ensure_ascii=False, indent=2))
+
+
+def save_creds(state_dir: Path, data: dict) -> None:
+    """写凭据；凭据不进日志。"""
+    _atomic_write(cred_path(state_dir), data)
+
+
+def save_pending(state_dir: Path, data: dict) -> None:
+    """授权中途状态（含 PKCE verifier），0600 原子写。
+
+    verifier 只存在发起授权的进程内存里，进程一退出 code 就作废。落盘后
+    即使本地回调端口没接住，也能用 llm login --callback-url 补完这一次。
+    按 state 单独留一份，避免用户点到旧标签页时 verifier 已被新登录冲掉。
+    """
+    _atomic_write(_pending_path(state_dir), data)
+    state = (data.get("state") or "").strip()
+    if state:
+        _atomic_write(_pending_path(state_dir, state), data)
+
+
+def load_pending(state_dir: Path, state: str = "") -> dict:
+    state = (state or "").strip()
+    path = _pending_path(state_dir, state)
+    if not path.exists():
+        return {}
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def clear_pending(state_dir: Path, state: str = "") -> None:
+    """清掉本次授权的 pending；按 state 清理，不误删别的授权。"""
+    state = (state or "").strip()
+    paths = [_pending_path(state_dir, state)] if state else [_pending_path(state_dir)]
+    default = _pending_path(state_dir)
+    if state and default not in paths:
+        try:
+            data = json.loads(default.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            data = {}
+        if not data or data.get("state") == state:
+            paths.append(default)
+    for path in paths:
+        try:
+            path.unlink()
+        except FileNotFoundError:
+            pass
 
 
 def status(state_dir: Path) -> dict:
@@ -103,8 +157,13 @@ def status(state_dir: Path) -> dict:
     c = load_creds(state_dir)
     scopes = set(c.get("scopes") or [])
     model = (c.get("model") or "").strip()
+    expires = c.get("expires_at")
+    expires_soon = isinstance(expires, (int, float)) and expires - time.time() <= 60
+    expires_passed = isinstance(expires, (int, float)) and expires <= time.time()
+    refreshable = bool(c.get("refresh_token") and c.get("client_id") not in (None, "", DYNAMIC_CLIENT))
     return {
-        "logged_in": bool(c.get("access_token") or c.get("refresh_token")),
+        "logged_in": refreshable or bool(c.get("access_token") and not expires_passed),
+        "needs_refresh": refreshable and (expires_soon or not c.get("access_token")),
         "plan_allowed": PLAN_SCOPE in scopes,
         "client_id": bool(c.get("client_id")),
         "host_id": bool(c.get("ext_agent_host_id")),
@@ -144,13 +203,17 @@ def _raise_http_error(e: urllib.error.HTTPError) -> None:
     if not isinstance(obj, dict):
         obj = {}
     code = _error_code(obj)
+    if code == "subscription_sharing_usage_unavailable":
+        raise SIWCError("ChatGPT 套餐用量暂时无法查询，请稍后重试", code) from None
     if e.code == 429 and code in USAGE_ERRORS:
         raise SIWCError(
             "ChatGPT 套餐额度或本应用限额已用尽，到 https://chatgpt.com/settings/usage 查看；不自动重试",
             code,
         ) from None
-    if code in RELOGIN_ERRORS or e.code == 401:
-        raise SIWCError(f"OpenAI 授权失效（HTTP {e.code}，{code or '未授权'}），请重跑 llm login", code) from None
+    if code == "invalid_client":
+        raise SIWCError("OpenAI 无法识别这份 OAuth 客户端，请检查客户端配置", code) from None
+    if e.code == 401:
+        raise SIWCError(f"OpenAI 未接受请求的身份或权限（HTTP 401，{code or '未知原因'}）", code) from None
     detail = obj.get("detail") if isinstance(obj.get("detail"), str) else ""
     raise SIWCError(f"OpenAI 返回错误：{detail or code or f'HTTP {e.code}'}（HTTP {e.code}）", code) from None
 
@@ -222,61 +285,18 @@ class _Callback(http.server.BaseHTTPRequestHandler):
         pass  # 回调 URL 带 code，绝不写日志
 
 
-def login(state_dir: Path, *, open_browser: bool = True,
-          timeout: float = 300.0, ask=None) -> dict:
-    """OAuth 动态注册 + PKCE + loopback 回调。返回脱敏后的 status。"""
-    creds = load_creds(state_dir)
-    host = _ensure_host_id(creds)
-    verifier, challenge = _pkce()
-    state = _b64url(secrets.token_bytes(24))
-    nonce = _b64url(secrets.token_bytes(24))
-    issued = (creds.get("client_id") or "").strip()
-    client_id = issued or DYNAMIC_CLIENT
-    save_creds(state_dir, creds)  # 先落 host_id，保证同一 host 稳定
+def _exchange_code(state_dir: Path, result: dict, pending: dict) -> dict:
+    """用回调参数 + 落盘的 PKCE 状态换 token。回调自动收到和手动贴 URL 都走这里。"""
+    if not pending:
+        raise SIWCError("回调 state 不匹配或授权状态不在本机，已丢弃这次授权")
+    state = pending.get("state") or ""
+    verifier = pending.get("verifier") or ""
+    host = pending.get("host") or ""
+    redirect = pending.get("redirect") or ""
+    issued = pending.get("issued") or ""
+    if not (state and verifier and host and redirect):
+        raise SIWCError("本地授权状态不完整，请重新运行 llm login")
 
-    server = http.server.HTTPServer(("127.0.0.1", 0), _Callback)
-    _Callback.result = {}
-    port = server.server_address[1]
-    redirect = f"http://127.0.0.1:{port}/auth/callback"
-    server.timeout = timeout
-
-    params = {
-        "client_id": client_id,
-        "ext_agent_host_id": host,
-        "response_type": "code",
-        "redirect_uri": redirect,
-        "scope": SCOPES,
-        "resource": RESOURCE,
-        "state": state,
-        "nonce": nonce,
-        "code_challenge_method": "S256",
-        "code_challenge": challenge,
-    }
-    if not issued:
-        params["agent_name_hint"] = AGENT_NAME
-    url = AUTHORIZE_URL + "?" + urllib.parse.urlencode(params)
-
-    say = ask or (lambda text: print(text, file=sys.stderr, flush=True))
-    say("浏览器里用 ChatGPT 账号授权；回调只监听本机 127.0.0.1。")
-    if open_browser:
-        try:
-            webbrowser.open(url)
-        except OSError:
-            pass
-        say("如果浏览器没打开，复制下面这个地址：")
-    else:
-        say("复制下面这个地址到浏览器：")
-    say(url)
-
-    # 浏览器可能先请求 favicon 等非回调路径；只把 /auth/callback 算数。
-    deadline = time.time() + timeout
-    while not _Callback.result and time.time() < deadline:
-        server.timeout = max(1.0, deadline - time.time())
-        server.handle_request()
-    server.server_close()
-    result = _Callback.result
-    if not result:
-        raise SIWCError("等待授权超时，没有收到回调")
     if result.get("error"):
         raise SIWCError(f"授权被拒绝：{result['error']}")
     if result.get("state") != state:
@@ -286,14 +306,16 @@ def login(state_dir: Path, *, open_browser: bool = True,
         raise SIWCError("回调里没有 authorization code")
 
     new_client = (result.get("client_id") or "").strip()
-    if issued:
-        if new_client and new_client != issued:
-            raise SIWCError("回调返回的 client_id 与已保存的不一致，已丢弃")
-        client_id = issued
-    else:
-        if not new_client:
-            raise SIWCError("注册回调没有返回 client_id，注册未完成")
-        client_id = new_client
+    if issued and new_client and new_client != issued:
+        raise SIWCError("回调返回的 client_id 与已保存的不一致，已丢弃")
+    # dynamic_agent_client 只是首次注册入口，官方明确要求用它换不到 token。
+    # 新注册从回调里取 issued client_id；再授权回调可能省略，用本机保存的。
+    client_id = issued or new_client
+    if not client_id or client_id == DYNAMIC_CLIENT:
+        raise SIWCError(
+            "注册未完成：回调没有返回可用的 client_id，不能用 dynamic_agent_client 换 token；"
+            "请重新运行 llm login 完成授权"
+        )
 
     token = _post_form(TOKEN_URL, {
         "grant_type": "authorization_code",
@@ -320,20 +342,133 @@ def login(state_dir: Path, *, open_browser: bool = True,
     }
     if not fresh["access_token"]:
         raise SIWCError("token 响应里没有 access_token")
-    save_creds(state_dir, fresh)
+    with _credential_lock(state_dir):
+        save_creds(state_dir, fresh)
+    clear_pending(state_dir, state)
     return status(state_dir)
+
+
+def login_from_callback(state_dir: Path, callback_url: str) -> dict:
+    """本地端口没接住回调时的兜底：把浏览器地址栏的 URL 贴回来换 token。"""
+    parsed = urllib.parse.urlparse(callback_url.strip())
+    if parsed.path != "/auth/callback":
+        raise SIWCError("这不是授权回调地址，应以 /auth/callback 开头且带 code 参数")
+    result = dict(urllib.parse.parse_qsl(parsed.query, keep_blank_values=True))
+    # 用回调里的 state 精确找那次授权的 verifier，避免点到旧标签页时用错密钥。
+    pending = load_pending(state_dir, result.get("state", ""))
+    if not pending:
+        raise SIWCError(
+            "这个回调地址对应的授权状态不在本机（可能是很久以前生成的，或本机已清理）。"
+            "请重新运行 llm login 生成新地址，用新地址完成授权后再贴回来"
+        )
+    return _exchange_code(state_dir, result, pending)
+
+
+def login(state_dir: Path, *, open_browser: bool = True,
+          wait: bool = True, timeout: float = 300.0, ask=None) -> dict | None:
+    """OAuth 动态注册 + PKCE + loopback 回调。
+
+    wait=True（默认）：先在本进程启动 127.0.0.1 回调监听，再打开浏览器，
+    授权完成后直接换 token。只占一个前台命令，不开后台任务。
+
+    wait=False：只生成授权地址并落盘状态后立即返回 None。这个模式没有监听，
+    浏览器跳回会显示「无法访问」，需要用 login_from_callback() 贴回地址。
+    """
+    with _credential_lock(state_dir):
+        creds = load_creds(state_dir)
+        host = _ensure_host_id(creds)
+        issued = (creds.get("client_id") or "").strip()
+        save_creds(state_dir, creds)
+    client_id = issued or DYNAMIC_CLIENT
+    verifier, challenge = _pkce()
+    state = _b64url(secrets.token_bytes(24))
+    nonce = _b64url(secrets.token_bytes(24))
+
+    say = ask or (lambda text: print(text, file=sys.stderr, flush=True))
+    if wait:
+        # 官方要求先起 listener 再开浏览器；否则回调必然 ERR_CONNECTION_REFUSED。
+        server = http.server.HTTPServer(("127.0.0.1", 0), _Callback)
+        _Callback.result = {}
+        port = server.server_address[1]
+        redirect = f"http://127.0.0.1:{port}/auth/callback"
+        server.timeout = timeout
+        say(f"本地回调监听已启动：{redirect}")
+    else:
+        server = None
+        redirect = "http://127.0.0.1:1455/auth/callback"
+
+    # 授权状态先落盘：进程退出、端口没接住时，仍能用 --callback-url 补完。
+    save_pending(state_dir, {
+        "state": state,
+        "nonce": nonce,
+        "verifier": verifier,
+        "host": host,
+        "redirect": redirect,
+        "issued": issued,
+        "saved_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+    })
+
+    params = {
+        "client_id": client_id,
+        "ext_agent_host_id": host,
+        "response_type": "code",
+        "redirect_uri": redirect,
+        "scope": SCOPES,
+        "resource": RESOURCE,
+        "state": state,
+        "nonce": nonce,
+        "code_challenge_method": "S256",
+        "code_challenge": challenge,
+    }
+    if not issued:
+        params["agent_name_hint"] = AGENT_NAME
+    url = AUTHORIZE_URL + "?" + urllib.parse.urlencode(params)
+
+    if wait:
+        say("浏览器里用 ChatGPT 账号授权；完成后会自动回到这个终端。")
+    if open_browser:
+        try:
+            webbrowser.open(url)
+        except OSError:
+            pass
+        say("如果浏览器没打开，复制下面这个地址：")
+    else:
+        say("复制下面这个地址到浏览器：")
+    say(url)
+
+    if not wait:
+        say("这个模式没有本地监听，浏览器跳回会显示「无法访问」；这是正常的。")
+        say("把地址栏那个完整地址复制回来，运行：")
+        say("  python3 -m service llm login --callback-url '<地址>'")
+        return None
+
+    say("超时或没跳回时，也可以把浏览器地址栏的完整地址贴回来补完。")
+    # 浏览器可能先请求 favicon 等非回调路径；只把 /auth/callback 算数。
+    deadline = time.time() + timeout
+    while not _Callback.result and time.time() < deadline:
+        server.timeout = max(1.0, deadline - time.time())
+        server.handle_request()
+    server.server_close()
+    result = _Callback.result
+    if not result:
+        raise SIWCError(
+            "等待授权超时，没有收到回调。本次授权状态已保存在本机，"
+            "若浏览器地址栏有 127.0.0.1.../auth/callback?code=... 的完整地址，"
+            "运行 python3 -m service llm login --callback-url '<地址>' 补完"
+        )
+    return _exchange_code(state_dir, result, load_pending(state_dir, result.get("state", "")))
 
 
 # ---------------------------------------------------------------- token
 
 
-def access_token(state_dir: Path, *, force: bool = False) -> str:
-    """过期前刷新；刷新串行化并原子写回，避免撞轮换中的 refresh token。"""
-    with _lock:
+def access_token(state_dir: Path) -> str:
+    """Read and refresh rotating credentials under the shared process lock."""
+    with _credential_lock(state_dir):
         creds = load_creds(state_dir)
         token = (creds.get("access_token") or "").strip()
         expires = float(creds.get("expires_at") or 0)
-        if token and not force and expires - time.time() > 60:
+        if token and expires - time.time() > 60:
             return token
         refresh = (creds.get("refresh_token") or "").strip()
         client = (creds.get("client_id") or "").strip()

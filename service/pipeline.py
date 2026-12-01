@@ -15,7 +15,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-from . import classifier, compose, config, selection, summary, term
+from . import classifier, compose, config, llm, selection, taxonomy, term
 
 ROOT = Path(__file__).resolve().parent.parent
 
@@ -29,18 +29,6 @@ STEPS = {
     5: "写入知识库",
 }
 TOTAL = len(STEPS)
-
-CLASSIFY_SYSTEM_HEAD = """你在给个人小红书收藏做归类。只输出 JSON：{"category": "类名", "confidence": "high|medium|low"}。
-
-候选类目（只能从中选一个）：
-"""
-
-CLASSIFY_SYSTEM_TAIL = """
-规则：
-- category 必须是候选类目里的原文，不要自拟、不要写「其他」「未分类」。
-- 内容不足或太杂时选最接近的一个，confidence 给 low。
-- 不要输出解释文字或额外字段。"""
-
 
 class PipelineError(RuntimeError):
     """某一步失败，调用方据此退出。"""
@@ -69,14 +57,6 @@ def _run_cmd(argv: list[str], reporter: term.Reporter) -> None:
         raise PipelineError(f"子进程退出码 {code}")
 
 
-def _categories(state_dir: Path) -> list[str]:
-    """候选类目取仓库模板，本地 categories.json 可覆盖。"""
-    local = Path(state_dir).parent / "derived" / "categories.json"
-    path = local if local.exists() else ROOT / "templates" / "categories.json"
-    data = json.loads(path.read_text(encoding="utf-8"))
-    return [c["name"] for c in data]
-
-
 def auto_classify(
     db_path: Path,
     state_dir: Path,
@@ -84,16 +64,29 @@ def auto_classify(
     chat_fn=None,
     log=None,
 ) -> dict:
-    """把 pending 且没有最终类目的素材，用 LLM 建议直接确认为最终类目。
+    """把 pending 素材的「主题」翻成大类并确认。
 
-    一键模式里人已经用 --all 授权「全部处理」，所以这里不再等人工复核；
-    需要改的人可以在写稿前用 tools/review_apply.py 改 human_final_category。
-    返回 {classified, skipped, failed}。
+    主题在采集期就定过了（worker 存进 suggest_category），这里绝大多数条目只需查表；
+    只有采集时没配 LLM、或模型没挑出来的条目，才补一次调用。
+    Returns classified, failed, and lookup counts.
     """
     say = log or (lambda *a: None)
     if not db_path.exists():
         raise PipelineError(f"缺少源数据库：{db_path}，先跑 db import")
-    if not cfg.configured and chat_fn is None:
+
+    conn = sqlite3.connect(db_path)
+    try:
+        rows = conn.execute(
+            "SELECT note_id, title, raw_text, ocr_text, suggest_category, suggest_confidence "
+            "FROM notes WHERE review_status = 'pending' "
+            "AND (final_category IS NULL OR final_category = '')"
+        ).fetchall()
+    finally:
+        conn.close()
+
+    if chat_fn is None and not cfg.configured and any(
+        not taxonomy.category_of(row[4] or "", state_dir) for row in rows
+    ):
         hint = ("chatgpt 模式还没登录，先跑 python3 -m service llm login"
                 if cfg.mode == "chatgpt" else
                 "设置 PIPE_LLM_BASE_URL / PIPE_LLM_API_KEY")
@@ -102,48 +95,52 @@ def auto_classify(
             "或先用 tools/review_apply.py 人工补分类"
         )
 
-    cats = _categories(state_dir)
-    system = CLASSIFY_SYSTEM_HEAD + "\n".join("- " + c for c in cats) + CLASSIFY_SYSTEM_TAIL
-    send = chat_fn or (lambda s, u: compose.chat(cfg, s, u, max_tokens=120, timeout=60))
+    system = classifier.system_prompt(state_dir)
+    send = chat_fn or (lambda s, u: llm.chat(cfg, s, u, max_tokens=60, timeout=60))
 
-    conn = sqlite3.connect(db_path)
-    try:
-        rows = conn.execute(
-            "SELECT note_id, title, raw_text, ocr_text FROM notes "
-            "WHERE review_status = 'pending' AND (final_category IS NULL OR final_category = '')"
-        ).fetchall()
-    finally:
-        conn.close()
+    out = {"classified": 0, "failed": 0, "lookup": 0}
+    updates: list[tuple[str, str, str, str]] = []
+    failure = None
+    for nid, title, raw, ocr, sug, sug_conf in rows:
+        topic = (sug or "").strip()
+        conf = (sug_conf or "medium").strip().lower()
+        if conf not in ("high", "medium", "low"):
+            conf = "medium"
+        cat = taxonomy.category_of(topic, state_dir)
+        if cat:
+            out["lookup"] += 1
+        else:
+            payload = classifier.build_input(title, raw or "", [], ocr or "", "")
+            try:
+                topic, conf = classifier.parse_suggestion(send(system, payload), state_dir)
+            except llm.LLMError as exc:
+                failure = exc
+                break
+            cat = taxonomy.category_of(topic, state_dir)
 
-    out = {"classified": 0, "skipped": 0, "failed": 0}
-    updates: list[tuple[str, str]] = []
-    for nid, title, raw, ocr in rows:
-        payload = f"标题：{title or '（无）'}\n正文：\n{(raw or '')[:2000]}\n图片文字：\n{(ocr or '')[:1000]}"
-        try:
-            reply = send(system, payload)
-            obj = classifier._extract_json(reply)
-            cat = (obj.get("category") or "").strip()
-            conf = (obj.get("confidence") or "low").strip().lower()
-        except (compose.ComposeError, ValueError, TypeError):
-            cat, conf = "", "low"
-        if cat not in cats:
+        if not cat:
             out["failed"] += 1
             continue
-        updates.append((cat, conf, nid))
-        out["classified"] += 1
+        updates.append((topic, conf, cat, nid))
 
     if updates:
         conn = sqlite3.connect(db_path)
         try:
-            conn.executemany(
+            cursor = conn.executemany(
                 "UPDATE notes SET suggest_category = ?, suggest_confidence = ?, "
-                "final_category = ?, review_status = 'confirmed' WHERE note_id = ?",
-                [(c, conf, c, nid) for c, conf, nid in updates],
+                "final_category = ?, review_status = 'confirmed' WHERE note_id = ? "
+                "AND review_status = 'pending' AND (final_category IS NULL OR final_category = '')",
+                updates,
             )
             conn.commit()
+            out["classified"] = cursor.rowcount
         finally:
             conn.close()
-    say(f"分类 {out['classified']} 条，未识别 {out['failed']} 条")
+    say(f"分类 {out['classified']} 条（{out['lookup']} 条来自采集期主题），"
+        f"未识别 {out['failed']} 条")
+    if failure is not None:
+        raise PipelineError(f"自动分类中断，已保存 {out['classified']} 条；"
+                            f"{failure}。处理后重跑 --from 2") from None
     return out
 
 
@@ -157,7 +154,7 @@ def run_all(
     log=None,
     reporter: term.Reporter | None = None,
 ) -> dict:
-    """按 0→5 顺序执行。dry_run 只跑到第 3 步，不调 LLM、不写盘。"""
+    """按 0→5 顺序执行。dry_run 跑完 step 0–3（到勾选与分包），不调 LLM、不写知识库。"""
     report = reporter or term.Reporter.from_log(log)
     cfg = config.Config().ensure()
     vault = Path(os.path.expanduser(str(vault))).resolve()
@@ -165,7 +162,7 @@ def run_all(
         raise PipelineError(f"知识库目录不存在：{vault}")
 
     report.header("小红书收藏 → 知识库", f"目标  {vault}")
-    llm = classifier.load_config(cfg.state_dir)
+    llm_cfg = classifier.load_config(cfg.state_dir)
     steps_done: list[int] = []
     stats: dict[str, object] = {}
 
@@ -191,12 +188,15 @@ def run_all(
     run(1, import_step)
 
     def classify_step(state):
+        if dry_run:
+            state.set("预演，跳过自动分类")
+            return
         pending = _count_pending(cfg.library_db)
         if pending == 0:
             state.set("无 pending，无需分类")
             return
         stats["classify"] = auto_classify(
-            cfg.library_db, cfg.state_dir, llm, chat_fn=chat_fn, log=report.detail
+            cfg.library_db, cfg.state_dir, llm_cfg, chat_fn=chat_fn, log=report.detail
         )
         state.set(f"确认 {stats['classify']['classified']} 条")
 
@@ -228,14 +228,20 @@ def run_all(
             cfg.data_dir / "derived" / "plan.json",
             cfg.data_dir / "derived" / "packs",
             cfg.data_dir / "derived" / "drafts",
-            llm, chat_fn=chat_fn, log=report.detail,
+            llm_cfg, chat_fn=chat_fn, log=report.detail,
         )
         stats["compose"] = res["counts"]
         written = res["counts"].get("written", 0)
-        state.set(f"写成 {written} 篇" + (f"，失败 {len(res['failures'])} 篇" if res["failures"] else ""))
-        if res["failures"]:
+        skipped = res["counts"].get("skipped", 0)
+        failed = len(res["failures"])
+        state.set(f"写成 {written} 篇，跳过 {skipped} 篇，失败 {failed} 篇")
+        if failed:
             for key, why in res["failures"]:
                 report.warn(f"{key}：{why}")
+            raise PipelineError(
+                f"写成 {written} 篇，跳过 {skipped} 篇，失败 {failed} 篇。"
+                "已保留成功草稿，处理后重跑 --from 4 继续写入知识库"
+            )
 
     run(4, compose_step)
 

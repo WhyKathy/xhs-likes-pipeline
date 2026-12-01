@@ -39,7 +39,7 @@ class TestBrowserFallback(unittest.TestCase):
         def ok(url, dest_dir, index, timeout=30.0):
             p = Path(dest_dir) / f"{index:02d}.jpg"
             p.write_bytes(b"\xff\xd8direct")
-            return p, 8
+            return p
 
         with mock.patch.object(downloader, "download", side_effect=ok) as dl:
             ok_list, bad_list = self._run()

@@ -28,12 +28,13 @@ ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from service import library, selection  # noqa: E402
+from service import library, selection, summary, taxonomy  # noqa: E402
+from service.config import Config  # noqa: E402
 from service.selection import COLUMNS  # noqa: E402
 
-DATA = Path(os.environ.get("PIPE_DATA_DIR") or ROOT / "data").resolve()
-DB = DATA / "state" / "library.sqlite"
-OUT = DATA / "derived"
+config = Config()
+DB = config.library_db
+OUT = config.data_dir / "derived"
 SELECT_CSV = OUT / "selection.csv"
 TOPIC_MAP = OUT / "topic_map.json"
 PLAN = OUT / "plan.json"
@@ -163,7 +164,7 @@ def cmd_select(args) -> int:
         w.writeheader()
         w.writerows(rows)
 
-    kept = sum(1 for r in rows if r["入库"] == "是")
+    kept = sum(1 for r in rows if selection.is_selected(r))
     fresh = sum(1 for r in rows if not r["入库"])
     print(f"[kb] 已生成 {SELECT_CSV}，{len(rows)} 个大类")
     if prev:
@@ -193,7 +194,7 @@ def read_selection(path: Path | None = None) -> dict[str, str]:
             cat = (r.get("大类") or "").strip()
             if not cat:
                 continue
-            if (r.get("入库") or "").strip() != "是":
+            if not selection.is_selected(r):
                 continue
             target = (r.get("目标目录") or "").strip()
             out[cat] = target or cat
@@ -201,18 +202,27 @@ def read_selection(path: Path | None = None) -> dict[str, str]:
 
 
 def split_by_topic(items: list[dict], tmap: dict) -> tuple[dict[tuple[str, str], list[dict]], list[str]]:
-    """按 大类→主题→细类 的显式映射分组。
+    """按 大类→主题 分组。
 
-    空细类（原无建议分类、人工判定的）走 `__default__`；映射里查不到的非空细类
-    说明配置漏了，单独报出来，不静默塞进「未归类」。
+    三种输入都要能落位：
+      1. 主题名本身就是词表里的主题（采集期归类的产物）→ 直接用它
+      2. 老数据里的自由标签（"大模型学习"）→ 查 topic_map 的别名
+      3. 都没有 → 落到该大类的 default，并记进 unmapped
+
+    unmapped 只统计真没对上的，不静默塞进「未归类」——它涨起来说明词表漏了东西。
     """
     sub2topic = {}
     for cat, topics in tmap.items():
         for topic, subs in topics.items():
             if topic == "__default__":
                 continue
+            sub2topic[(cat, topic)] = topic  # 主题名自映射：新数据不用别名表
             for s in subs:
                 sub2topic[(cat, s)] = topic
+    for cat in taxonomy.names():
+        for topic in taxonomy.topics_of(cat):
+            sub2topic[(cat, topic)] = topic
+
     out = defaultdict(list)
     unmapped = []
     for m in items:
@@ -222,11 +232,9 @@ def split_by_topic(items: list[dict], tmap: dict) -> tuple[dict[tuple[str, str],
         if topic is None:
             if sub:
                 unmapped.append(f"{cat}/{sub}")
-                topic = "未归类"
-            else:
-                topic = tmap.get(cat, {}).get("__default__") or next(
-                    (k for k in tmap.get(cat, {}) if k != "__default__"), "未归类"
-                )
+            topic = (tmap.get(cat, {}).get("__default__")
+                     or taxonomy.default_of(cat)
+                     or "未归类")
         out[(cat, topic)].append(m)
     return out, unmapped
 
@@ -376,10 +384,6 @@ def frontmatter(text: str) -> dict:
     return out
 
 
-GEN_BEGIN = "<!-- generated:begin -->"
-GEN_END = "<!-- generated:end -->"
-
-
 def summary_index(vault: Path) -> dict[tuple[str, str], Path]:
     """扫知识库里由本流水线生成的 md，按 frontmatter 的 topic 建索引。
 
@@ -408,12 +412,11 @@ def judge(text: str, need: set[str], is_summary: bool) -> tuple[str, str]:
     成品只看 generated 段：manual 段是人写的补充，内容再多也不能证明素材被汇总过。
     """
     if is_summary:
-        i, j = text.find(GEN_BEGIN), text.find(GEN_END)
-        body = text[i + len(GEN_BEGIN):j] if 0 <= i < j else ""
+        body = summary.parse(text)["generated"] or ""
     else:
         k = text.find("\n---", 4)
         body = text[k + 4:] if text.startswith("---") and k >= 0 else text
-    lost = need - set(re.findall(r"[0-9a-f]{24}", body))
+    lost = summary.missing_ids(body, sorted(need))
     if lost:
         return "partial", f"漏 {len(lost)} 条 note_id"
     prose = "\n".join(
@@ -462,7 +465,8 @@ def cmd_check(args) -> int:
 
         md = DRAFTS / cat / f"{slug(topic)}.md"
         if md.exists():
-            state, why = judge(md.read_text(encoding="utf-8"), need, is_summary=False)
+            _, body = summary.read_draft(md)
+            state, why = judge(body, need, is_summary=False)
             if state == "ok":
                 in_draft.append(key)
                 continue
@@ -513,7 +517,7 @@ def cmd_scaffold(args) -> int:
 
     made = 0
     for (cat, topic), packs in by_topic.items():
-        md = OUT / cat / f"{slug(topic)}.md"
+        md = DRAFTS / cat / f"{slug(topic)}.md"
         if md.exists():
             continue
         note_ids = [n for p in packs for n in p["notes"]]

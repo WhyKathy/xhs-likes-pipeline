@@ -166,6 +166,19 @@ class TestHelpers(unittest.TestCase):
         u = detail.build_url("abc", "a+b/c=")
         self.assertIn("xsec_token=a%2Bb%2Fc%3D", u)
 
+    def test_replace_state_overwrites_existing(self):
+        html = '<script>window.__INITIAL_STATE__ = {"old": 1}</script><div>x</div>'
+        out = detail.replace_state(html, '{"new": 2}')
+        self.assertIn('{"new": 2}', out)
+        self.assertNotIn('"old"', out)
+        self.assertTrue(out.endswith("<div>x</div>"))
+
+    def test_replace_state_prepends_when_absent(self):
+        out = detail.replace_state("<div>y</div>", '{"new": 2}')
+        self.assertEqual(
+            out, '<script>window.__INITIAL_STATE__={"new": 2}</script><div>y</div>'
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

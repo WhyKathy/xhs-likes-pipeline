@@ -1,10 +1,13 @@
-"""LLM 分类建议。
+"""LLM 归类建议：从固定词表里挑一个主题。
 
 两条硬约束（PRD §8.6 / §6.4）：
   1. 只出建议，绝不写 human_* 字段
-  2. 拿不准时允许返回空分类 + confidence=low，禁止为填满字段强行选类
+  2. 拿不准时允许返回空主题 + confidence=low，禁止为填满字段强行选词
 
-没有配置 LLM 时不报错、不假装成功：返回空分类 + low，并且在 system_suggest_model 里
+主题只能取自 `taxonomy` 的词表，模型自造的词一律作废（返回空）——自由词表会让
+知识库的口径随模型措辞漂移，每一批都要人工补映射。
+
+没有配置 LLM 时不报错、不假装成功：返回空主题 + low，并且在 system_suggest_model 里
 写明 "unconfigured"。这比默认给个"其他"更有用——"其他"会被人当成真实建议去复核。
 """
 
@@ -13,23 +16,30 @@ from __future__ import annotations
 import json
 import os
 import re
-import urllib.error
-import urllib.request
 from pathlib import Path
 
-DEFAULT_BASE = "https://api.openai.com/v1"
+from . import llm, taxonomy
+
 DEFAULT_MODEL = "gpt-4o-mini"
 
-SYSTEM_PROMPT = """你在为一个个人的知识素材库做初步归类。
+_PROMPT_HEAD = """你在为一个个人的知识素材库归类。
 
-素材来自小红书点赞的笔记，内容包括技术文章、面试经验、工程踩坑、游戏攻略、生活分享等。
+素材是小红书点赞的笔记。下面每行是「大类：该大类下的主题」。你只做一件事：挑一个最贴切的主题。
+
+"""
+
+_PROMPT_TAIL = """
 
 规则：
-1. 只输出 JSON，不要任何解释文字，格式：{"category": "分类名", "confidence": "high|medium|low"}
-2. category 是你自己拟的中文短标签（2–8 字），例如 "AI Agent"、"FDE工程经验"、"金铲铲阵容"、"日常分享"。
-3. 判断依据不足、内容太杂、或只是无信息量的碎片时，category 必须返回空字符串 ""，confidence 返回 "low"。
-   宁可返回空，也不要为了有输出而勉强选一个类别——空值会被人复核，错分类会被人误信。
+1. 只输出 JSON，不要任何解释文字：{"topic": "主题名", "confidence": "high|medium|low"}
+2. topic 必须与上面某个主题逐字相同，不要改写、不要自己造词、不要拿大类名顶替。
+3. 内容太杂或信息量不足时，topic 返回 ""、confidence 返回 "low"。
+   宁可返回空，也不要勉强挑一个——空值会被人复核，错分类会被人误信。
 4. 不要输出枚举之外的额外字段。"""
+
+
+def system_prompt(state_dir: Path | None = None) -> str:
+    return _PROMPT_HEAD + taxonomy.prompt_block(state_dir) + _PROMPT_TAIL
 
 
 class LLMConfig:
@@ -82,7 +92,7 @@ def build_input(title: str, desc: str, tags: list[str], ocr_text: str, note_type
     if desc:
         parts.append("正文：\n" + desc[:2500])
     if ocr_text:
-        parts.append(f"图片文字（{note_type}）：\n" + ocr_text[:2000])
+        parts.append("图片文字：\n" + ocr_text[:2000])
     if note_type == "video":
         parts.append("注意：这是视频笔记，正文是作者写的视频文案。")
     return "\n\n".join(parts)
@@ -90,9 +100,12 @@ def build_input(title: str, desc: str, tags: list[str], ocr_text: str, note_type
 
 def _extract_json(text: str) -> dict:
     """从模型输出里抓 JSON。不假设模型严格听话。"""
-    text = (text or "").strip()
+    if not isinstance(text, str):
+        return {}
+    text = text.strip()
     try:
-        return json.loads(text)
+        obj = json.loads(text)
+        return obj if isinstance(obj, dict) else {}
     except json.JSONDecodeError:
         pass
     m = re.search(r"\{.*\}", text, re.S)
@@ -104,64 +117,38 @@ def _extract_json(text: str) -> dict:
         return {}
 
 
-def suggest(cfg: LLMConfig, payload: str, timeout: float = 45.0) -> tuple[str, str, str]:
-    """返回 (category, confidence, model_note)。
+def parse_suggestion(text: str, state_dir: Path | None) -> tuple[str, str]:
+    """Map a model response to a vocabulary topic and confidence."""
+    obj = _extract_json(text)
+    topic = obj.get("topic") or obj.get("category")
+    confidence = obj.get("confidence")
+    topic = topic.strip() if isinstance(topic, str) else ""
+    confidence = confidence.strip().lower() if isinstance(confidence, str) else "low"
+    if not taxonomy.category_of(topic, state_dir):
+        return "", "low"
+    return topic, confidence if confidence in ("high", "medium", "low") else "low"
 
-    任何失败都不抛异常：分类是增强项，不该让一次 500 把整条采集判成失败。
+
+def suggest(cfg: LLMConfig, payload: str, timeout: float = 45.0) -> tuple[str, str, str]:
+    """返回 (主题, 置信度, model_note)。
+
+    任何失败都返回空主题 + low：归类是增强项，不该让一次 500 把整条采集判成失败。
+    请求走 `llm.chat`——api / chatgpt 两种模式的差异只在那里处理，本函数不碰网络细节。
     """
     if not cfg.configured:
         return "", "low", "unconfigured"
 
-    body = json.dumps(
-        {
-            "model": cfg.model,
-            "temperature": 0.0,  # 分类要可复现，不要创意
-            "max_tokens": 120,
-            "messages": [
-                {"role": "system", "content": SYSTEM_PROMPT},
-                {"role": "user", "content": payload},
-            ],
-        },
-        ensure_ascii=False,
-    ).encode("utf-8")
-
-    req = urllib.request.Request(
-        cfg.base_url + "/chat/completions",
-        data=body,
-        headers={
-            "Content-Type": "application/json",
-            "Authorization": f"Bearer {cfg.api_key}",
-        },
-        method="POST",
-    )
-
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            data = json.loads(resp.read().decode("utf-8", "replace"))
-    except urllib.error.HTTPError as e:
-        return "", "low", f"{cfg.model}:HTTP{e.code}"
-    except (urllib.error.URLError, TimeoutError, OSError, json.JSONDecodeError):
-        return "", "low", f"{cfg.model}:error"
+        content = llm.chat(
+            cfg,
+            system_prompt(cfg.state_dir),
+            payload,
+            temperature=0.0,  # 归类要可复现，不要创意
+            max_tokens=60,
+            timeout=timeout,
+        )
+    except llm.LLMError as e:
+        return "", "low", f"{cfg.model}:{e}"
 
-    try:
-        content = data["choices"][0]["message"]["content"]
-    except (KeyError, IndexError, TypeError):
-        return "", "low", f"{cfg.model}:badshape"
-
-    obj = _extract_json(content)
-    cat = obj.get("category")
-    conf = obj.get("confidence")
-
-    cat = (cat or "").strip() if isinstance(cat, str) else ""
-    conf = (conf or "").strip().lower() if isinstance(conf, str) else ""
-
-    # 模型偶尔会返回 "其他"/"未分类" 这类伪分类，当作空处理
-    if cat in ("其他", "未分类", "unknown", "other", "无"):
-        cat = ""
-
-    if conf not in ("high", "medium", "low"):
-        conf = "low"
-    if not cat:
-        conf = "low"  # 无分类不可能有高置信，强制对齐
-
-    return cat[:20], conf, cfg.model
+    topic, confidence = parse_suggestion(content, cfg.state_dir)
+    return topic, confidence, cfg.model

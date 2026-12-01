@@ -26,13 +26,15 @@ YELLOW = "\033[33m"
 BLUE = "\033[34m"
 CYAN = "\033[36m"
 
+RULE_WIDTH = 56
+
 UNICODE = {
     "run": "▸", "ok": "✓", "fail": "✗", "skip": "○",
-    "info": "·", "warn": "!", "bar": "━", "arrow": "→",
+    "info": "·", "warn": "!", "bar": "━",
 }
 ASCII = {
     "run": ">", "ok": "[OK]", "fail": "[FAIL]", "skip": "[SKIP]",
-    "info": "-", "warn": "[!]", "bar": "-", "arrow": "->",
+    "info": "-", "warn": "[!]", "bar": "-",
 }
 
 
@@ -55,7 +57,8 @@ class Reporter:
         tty = bool(getattr(self.stream, "isatty", lambda: False)())
         if color is None:
             color = tty and "NO_COLOR" not in os.environ and os.environ.get("TERM") != "dumb"
-            if os.environ.get("FORCE_COLOR"):
+            # FORCE_COLOR=0 是明确关闭，不能当"非空即真"
+            if os.environ.get("FORCE_COLOR", "").strip() not in ("", "0"):
                 color = True  # 仅自动判断时生效，显式传 color=False 永远优先
         if unicode is None:
             unicode = _stream_utf8(self.stream) and os.environ.get("TERM") != "dumb"
@@ -82,13 +85,19 @@ class Reporter:
     def _sym(self, name: str, code: str = "") -> str:
         return self._paint(self.symbols[name], code)
 
+    def _rule(self) -> None:
+        self._write("  " + self._paint(self.symbols["bar"] * RULE_WIDTH, DIM))
+
+    def _notice(self, sym: str, color: str, text: str) -> None:
+        self._write(f"  {self._sym(sym, color)} {self._paint(text, color)}")
+
     # ------------------------------------------------------------ 对外
     def header(self, title: str, subtitle: str = "") -> None:
         self._write("")
         self._write("  " + self._paint(title, BOLD))
         if subtitle:
             self._write("  " + self._paint(subtitle, DIM))
-        self._write("  " + self._paint(self.symbols["bar"] * 56, DIM))
+        self._rule()
 
     def info(self, text: str) -> None:
         self._write(f"  {self._sym('info', CYAN)} {text}")
@@ -99,10 +108,10 @@ class Reporter:
             self._write("    " + self._paint(line, DIM))
 
     def warn(self, text: str) -> None:
-        self._write(f"  {self._sym('warn', YELLOW)} {self._paint(text, YELLOW)}")
+        self._notice("warn", YELLOW, text)
 
     def error(self, text: str) -> None:
-        self._write(f"  {self._sym('fail', RED)} {self._paint(text, RED)}")
+        self._notice("fail", RED, text)
 
     def skip(self, index: int, total: int, label: str, reason: str) -> None:
         self._write(
@@ -125,7 +134,7 @@ class Reporter:
             secs = time.monotonic() - started
             self._write(
                 f"  {self._sym('fail', RED)} [{index}/{total}] {label}  "
-                f"{self._paint('失败（' + f'{secs:.1f}s' + '）', RED)}"
+                f"{self._paint(f'失败（{secs:.1f}s）', RED)}"
             )
             raise
         else:
@@ -140,7 +149,7 @@ class Reporter:
         mark = self._sym("ok", GREEN if ok else RED)
         line = "  ".join(parts)
         self._write("")
-        self._write("  " + self._paint(self.symbols["bar"] * 56, DIM))
+        self._rule()
         self._write(f"  {mark} {self._paint(line, BOLD)}")
 
 
@@ -159,7 +168,7 @@ class _CallbackReporter(Reporter):
 
     def __init__(self, log: Callable[[str], None]) -> None:
         self._log = log
-        # 不走 Reporter.__init__ 的流检测：回调后面未必是终端
+        self.stream = None  # 没有真实流，_write 已被覆写
         self.color = False
         self.symbols = ASCII
 
