@@ -3,8 +3,27 @@
 运行： python3 -m unittest discover -s tests -t .
 """
 
+import os
 import tempfile
 from pathlib import Path
+
+# 测试进程里把两条节奏通道关掉。`pacing` 的 wait() 是真 time.sleep：图片通道
+# 25 张/分 = 每张 2.4s，一篇 3 图的流程测试光等待就 5s，几十个用例叠起来是
+# 几分钟的纯睡；再叠加 worker 软失败路径里的 slowdown(1.5/2.0)，间隔会翻到
+# 十几秒。这不产生任何断言价值，只让整套测试看起来像卡死。
+#
+# 这里在导入 service 之前生效：pacing 的 DOC/IMG 是模块级单例，构造时读环境。
+# 只影响测试进程，生产默认值不变。要验证限速本身请用 tests/test_pacing.py，
+# 那边自己构造 Pacer + FakeClock，不受这些开关影响。
+for _k in (
+    "XHS_NOTES_PER_MIN",
+    "XHS_MIN_GAP",
+    "XHS_IMAGES_PER_MIN",
+    "XHS_MIN_IMG_GAP",
+    "XHS_PAUSE_EVERY",
+    "XHS_SESSION_MINUTES",
+):
+    os.environ[_k] = "0"
 
 # 系统的 /tmp、/var/tmp 在某些环境里会被锁掉（沙箱、安全策略），此时
 # tempfile 探测不到可用目录、TemporaryDirectory() 直接抛 FileNotFoundError，

@@ -1,15 +1,15 @@
 """存储层：目录约定、meta 原子写、字段校验。
 
-这一层是整个流水线的契约中心。它只做三件事：
-  1. 决定文件落在哪（目录布局）
-  2. 保证写入不会产生半个文件（原子写）
-  3. 拒绝不合法的字段（校验前置于落盘）
+这一层是整个流水线的契约中心：文件落在哪（目录布局）、写入不会产生半个
+文件（原子写）、不合法的字段不落盘（校验前置于落盘），以及按约定格式写
+正文 / OCR / 评论 / 原始 HTML 这些附属文件。
 
 不删除任何已有素材：抓取失败只改 source_status，目录保留。
 """
 
 from __future__ import annotations
 
+import gzip
 import hashlib
 import json
 import os
@@ -80,8 +80,8 @@ def validate_target(target: str) -> str:
             raise ValidationError(f"迁移目标含空路径段: {target!r}")
         if p != p.strip():
             raise ValidationError(f"路径段首尾不允许空格: {target!r}")
-        if p in (".", ".."):
-            raise ValidationError(f"迁移目标含 . 或 ..: {target!r}")
+        if p == ".":
+            raise ValidationError(f"迁移目标含 . 路径段: {target!r}")
     return t
 
 
@@ -116,7 +116,7 @@ def images_dir(root: Path, note_id: str) -> Path:
     return note_dir(root, note_id) / "images"
 
 
-def _atomic_write(path: Path, data: str | bytes, *, encoding: str = "utf-8") -> None:
+def _atomic_write(path: Path, data: str | bytes) -> None:
     """先写同目录临时文件再 os.replace。
 
     直接 open(w) 时若进程被杀，会留下半个文件；而半个 meta.json 比没有 meta.json 更糟 ——
@@ -126,9 +126,10 @@ def _atomic_write(path: Path, data: str | bytes, *, encoding: str = "utf-8") -> 
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp = tempfile.mkstemp(dir=str(path.parent), prefix=".tmp_", suffix=path.suffix)
     try:
-        mode = "wb" if isinstance(data, bytes) else "w"
-        kwargs = {} if isinstance(data, bytes) else {"encoding": encoding, "newline": "\n"}
-        with os.fdopen(fd, mode, **kwargs) as f:
+        binary = isinstance(data, bytes)
+        mode = "wb" if binary else "w"
+        extra = {} if binary else {"newline": "\n"}
+        with os.fdopen(fd, mode, **extra) as f:
             f.write(data)
             f.flush()
             os.fsync(f.fileno())
@@ -141,8 +142,8 @@ def _atomic_write(path: Path, data: str | bytes, *, encoding: str = "utf-8") -> 
         raise
 
 
-def atomic_write_text(path: Path, text: str, encoding: str = "utf-8") -> None:
-    _atomic_write(path, text, encoding=encoding)
+def atomic_write_text(path: Path, text: str) -> None:
+    _atomic_write(path, text)
 
 
 def atomic_write_bytes(path: Path, data: bytes) -> None:
@@ -279,8 +280,10 @@ def write_ocr_text(root: Path, note_id: str, blocks: list[tuple[str, str]]) -> i
     usable = [(f, t) for f, t in blocks if t and t.strip()]
     if not usable:
         p = note_dir(root, note_id) / "ocr_text.md"
-        if p.exists():
+        try:
             p.unlink()  # 上一轮有、这一轮没识别出东西，删掉避免误导
+        except OSError:
+            pass
         return 0
     parts = []
     for i, (fname, text) in enumerate(usable, 1):
@@ -342,8 +345,6 @@ def archive_html(root: Path, note_id: str, html: str) -> None:
     解析规则一定会改（小红书改版是常态），存下来就能就地重解析，
     不必重新请求 —— 重请求等于重新暴露一次风控特征。
     """
-    import gzip
-
     atomic_write_bytes(
         note_dir(root, note_id) / "detail.html.gz",
         gzip.compress(html.encode("utf-8"), compresslevel=6),
@@ -351,8 +352,6 @@ def archive_html(root: Path, note_id: str, html: str) -> None:
 
 
 def read_archived_html(root: Path, note_id: str) -> str | None:
-    import gzip
-
     p = note_dir(root, note_id) / "detail.html.gz"
     if not p.exists():
         return None

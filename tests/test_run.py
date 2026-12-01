@@ -10,6 +10,7 @@ import json
 import sqlite3
 import sys
 import unittest
+import urllib.error
 from pathlib import Path
 from unittest.mock import patch
 
@@ -17,7 +18,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
 from tests import tmpdir  # noqa: E402
-from service import classifier, compose, pipeline, selection, term  # noqa: E402
+from service import classifier, compose, llm, pipeline, selection, term  # noqa: E402
 from tools import kb_build  # noqa: E402
 
 IDS = ["a" * 24, "b" * 24]
@@ -87,20 +88,23 @@ class ComposeTest(unittest.TestCase):
         self.assertEqual(res["calls"], 0)
 
     def test_unconfigured_llm_errors_clearly(self):
-        with self.assertRaises(compose.ComposeError) as cm:
-            compose.chat(classifier.LLMConfig(mode="api"), "s", "u")
-        self.assertIn("写稿需要 LLM", str(cm.exception))
+        with self.assertRaises(llm.LLMError) as cm:
+            llm.chat(classifier.LLMConfig(mode="api"), "s", "u")
+        self.assertIn("需要 LLM", str(cm.exception))
 
     def test_unconfigured_chatgpt_errors_clearly(self):
-        with self.assertRaises(compose.ComposeError) as cm:
-            compose.chat(classifier.LLMConfig(), "s", "u")
+        with self.assertRaises(llm.LLMError) as cm:
+            llm.chat(classifier.LLMConfig(), "s", "u")
         self.assertIn("llm login", str(cm.exception))
 
     def test_chat_reports_http_error_without_key(self):
         cfg = classifier.LLMConfig(base_url="http://x", api_key="SECRET_KEY", model="m", mode="api")
-        with patch.object(compose.urllib.request, "urlopen", side_effect=Exception("boom")):
-            pass  # 这里只验证失败路径不会把 key 拼进普通异常；实际 HTTPError 在下一测
-        self.assertNotIn("SECRET_KEY", cfg.model)
+        err = urllib.error.HTTPError("http://x", 500, "boom", {}, None)
+        with patch.object(llm.urllib.request, "urlopen", side_effect=err):
+            with self.assertRaises(llm.LLMError) as cm:
+                llm.chat(cfg, "s", "u")
+        self.assertIn("HTTP 500", str(cm.exception))
+        self.assertNotIn("SECRET_KEY", str(cm.exception))
 
     def test_build_drafts_reports_each_topic(self):
         plan = {
@@ -141,9 +145,17 @@ class TemplateTest(unittest.TestCase):
             t = kb_build.load_topic_map()
         self.assertIn("AI与大模型", t)
 
-    def test_categories_template_shape(self):
-        data = json.loads((ROOT / "templates" / "categories.json").read_text(encoding="utf-8"))
-        self.assertTrue(all({"name", "topics", "default"} <= set(c) for c in data))
+    def test_taxonomy_shape_and_unique_topics(self):
+        """主题名全局唯一 → 「选主题」等于「定大类」，不需要第二次判断。"""
+        data = json.loads((ROOT / "templates" / "taxonomy.json").read_text(encoding="utf-8"))
+        cats = data["categories"]
+        self.assertGreaterEqual(len(cats), 12)
+        seen: list[str] = []
+        for c in cats:
+            self.assertTrue({"name", "topics", "default"} <= set(c))
+            self.assertIn(c["default"], c["topics"], c["name"])
+            seen += c["topics"]
+        self.assertEqual(len(seen), len(set(seen)), "主题名重复会让主题→大类不唯一")
 
 
 class AutoClassifyTest(unittest.TestCase):
@@ -166,33 +178,54 @@ class AutoClassifyTest(unittest.TestCase):
         conn.commit()
         conn.close()
 
-    def test_pending_becomes_confirmed_with_template_category(self):
+    def test_pending_becomes_confirmed_with_template_topic(self):
         cfg = classifier.LLMConfig(base_url="http://x", api_key="k", model="m", mode="api")
         calls = []
 
         def fake(s, u):
             calls.append(s)
-            return json.dumps({"category": "AI与大模型", "confidence": "high"})
+            return json.dumps({"topic": "AI 学习与工程", "confidence": "high"})
 
         res = pipeline.auto_classify(self.db, self.state, cfg, chat_fn=fake)
         self.assertEqual(res["classified"], 2)
-        self.assertIn("AI与大模型", calls[0])  # 候选类目来自模板
+        self.assertIn("AI 学习与工程", calls[0])  # 候选主题来自词表
         conn = sqlite3.connect(self.db)
-        rows = conn.execute("SELECT final_category, review_status FROM notes").fetchall()
+        rows = conn.execute("SELECT suggest_category, final_category, review_status FROM notes").fetchall()
         conn.close()
-        self.assertEqual({r for r in rows}, {("AI与大模型", "confirmed")})
+        # 主题落 suggest_category，大类由查表得出
+        self.assertEqual(set(rows), {("AI 学习与工程", "AI与大模型", "confirmed")})
 
     def test_unknown_category_counts_as_failed_and_does_not_write(self):
         cfg = classifier.LLMConfig(base_url="http://x", api_key="k", model="m", mode="api")
         res = pipeline.auto_classify(
             self.db, self.state, cfg,
-            chat_fn=lambda s, u: json.dumps({"category": "瞎编的类", "confidence": "high"}),
+            chat_fn=lambda s, u: json.dumps({"topic": "瞎编的类", "confidence": "high"}),
         )
         self.assertEqual(res["failed"], 2)
         conn = sqlite3.connect(self.db)
         n = conn.execute("SELECT count(*) FROM notes WHERE review_status='confirmed'").fetchone()[0]
         conn.close()
         self.assertEqual(n, 0)
+
+    def test_topic_from_capture_skips_llm(self):
+        """采集期已有主题的条目只查表，不再问一遍——这正是两阶段合并后的主要收益。"""
+        conn = sqlite3.connect(self.db)
+        conn.execute("UPDATE notes SET suggest_category='面经题库' WHERE note_id=?", (IDS[0],))
+        conn.commit()
+        conn.close()
+
+        calls = []
+        cfg = classifier.LLMConfig(base_url="http://x", api_key="k", model="m", mode="api")
+        res = pipeline.auto_classify(
+            self.db, self.state, cfg,
+            chat_fn=lambda s, u: calls.append(u) or json.dumps({"topic": "面经题库"}),
+        )
+        self.assertEqual((res["classified"], res["lookup"]), (2, 1))
+        self.assertEqual(len(calls), 1)  # 只有缺主题的那条被问
+        conn = sqlite3.connect(self.db)
+        cats = conn.execute("SELECT DISTINCT final_category FROM notes").fetchall()
+        conn.close()
+        self.assertEqual(cats, [("AI与大模型",)])
 
     def test_unconfigured_without_fake_errors_clearly(self):
         with self.assertRaises(pipeline.PipelineError) as cm:

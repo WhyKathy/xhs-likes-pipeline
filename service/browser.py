@@ -15,6 +15,7 @@
 
 from __future__ import annotations
 
+import base64
 import json
 import random
 import re
@@ -22,9 +23,12 @@ import time
 import urllib.error
 import urllib.request
 from pathlib import Path
-from urllib.parse import parse_qs, unquote, urlparse
+from urllib.parse import parse_qs, quote, unquote, urlparse
 
+from . import detail, pacing
 from .config import Config
+
+# playwright 故意不在模块级导入：没装它的环境仍要能 import 本模块跑解析测试。
 
 HOME = "https://www.xiaohongshu.com/explore"
 # 实测（2026-11-28，账号 5ab701a6…）：赞过页的 query 是 tab=liked，不是 tab=likes。
@@ -81,8 +85,6 @@ def harvest(obj: object, limit: int = 40000) -> dict[str, str]:
 
 
 def source_url(note_id: str, token: str) -> str:
-    from urllib.parse import quote
-
     return (
         f"https://www.xiaohongshu.com/explore/{note_id}"
         f"?xsec_token={quote(token, safe='')}&xsec_source=pc_user"
@@ -252,21 +254,10 @@ class BrowserFetch:
         profile_dir: Path,
         log,
         headless: bool = False,
-        min_gap: float | None = None,
-        max_gap: float | None = None,
     ):
         self.profile_dir = profile_dir
         self.log = log
         self.headless = headless
-        # 节奏不再由这里管，统一交给 pacing.DOC。保留这两个参数只是为了兼容
-        # 老调用方：显式传了就映射成速率上限（60/max_gap）与最小间隔。
-        if min_gap is not None or max_gap is not None:
-            from . import pacing
-
-            if max_gap:
-                pacing.DOC.per_min = 60.0 / float(max_gap)
-            if min_gap is not None:
-                pacing.DOC.min_gap = float(min_gap)
         self._pw = None
         self._ctx = None
         self._page = None
@@ -318,14 +309,14 @@ class BrowserFetch:
         """
         return bool(html) and ("noteDetailMap" in html or '"noteId"' in html)
 
-    def _wait_rendered(self, note_id: str) -> str:
+    def _wait_rendered(self) -> str:
         """等正文真的挂上去，返回命中的判据（dom / state / 空串）。
 
         为什么不能只等固定时长：详情页是客户端渲染，`domcontentloaded` 时
         只有骨架，正文要等数据回来才进 DOM。实测 1.2s 拿到的仍是 37KB 空壳，
         3s 才是 345KB 完整页——之前 774 条全失败就是卡在这个时长上。
         """
-        js = """(nid) => {
+        js = """() => {
             const box = document.querySelector('#noteContainer') || document.querySelector('.note-container');
             if (box && box.innerText.trim().length > 20) return 'dom';
             try {
@@ -336,7 +327,7 @@ class BrowserFetch:
             return '';
         }"""
         try:
-            handle = self._page.wait_for_function(js, arg=note_id, timeout=15000)
+            handle = self._page.wait_for_function(js, timeout=15000)
             return (handle.json_value() if handle else "") or ""
         except Exception:
             return ""
@@ -400,8 +391,6 @@ class BrowserFetch:
         invalid，而是整轮采集直接停机：128 条待抓里只要有一条 token 过期，
         队列就再也推不动。
         """
-        from . import detail
-
         try:
             r = self._page.evaluate(self._RESTRICT_JS) or {}
         except Exception:
@@ -419,8 +408,6 @@ class BrowserFetch:
         风控生效时服务端会把详情页转走，导航一直不停，重试也拿不到——那种情况
         由 _check_restricted 提前拦住，不走这里。
         """
-        from . import detail
-
         last = ""
         for _ in range(tries):
             try:
@@ -434,8 +421,6 @@ class BrowserFetch:
         raise detail.DetailError(f"页面持续跳转，读不到内容: {last}", retryable=True)
 
     def __call__(self, url: str) -> str:
-        from . import detail
-
         if self._ctx is None:
             self.open()
 
@@ -443,11 +428,6 @@ class BrowserFetch:
         # ECONNRESET 直接重置，而同一时刻 page.goto 畅通。用它只会白耗额度、
         # 再退回导航，等于每篇多送一次可疑请求。
         self._pace()
-
-        note_id = ""
-        m = re.search(r"/(?:explore|discovery/item)/([0-9a-f]{24})", url)
-        if m:
-            note_id = m.group(1)
 
         try:
             self._page.goto(url, wait_until="domcontentloaded", timeout=45000)
@@ -457,7 +437,7 @@ class BrowserFetch:
         # 先看是不是被转到了验证页，再决定要不要继续读内容
         self._check_restricted()
 
-        ready = self._wait_rendered(note_id)
+        ready = self._wait_rendered()
         html = self._content()
 
         # 用运行时 state 替换 DOM 里那一段 SSR 文本，让存档的 HTML 自带真数据。
@@ -469,11 +449,7 @@ class BrowserFetch:
             runtime = ""
 
         if runtime:
-            sm = detail._STATE_RE.search(html)
-            if sm:
-                html = html[: sm.start(1)] + runtime + html[sm.end(1):]
-            else:
-                html = f"<script>window.__INITIAL_STATE__={runtime}</script>" + html
+            html = detail.replace_state(html, runtime)
         elif not self._looks_like_note(html):
             # 运行时没有 note，DOM 也没有：先排除被转走（风控），再判空壳。
             # 这两件事的处置完全不同——空壳值得重试，被风控要立刻停。
@@ -485,8 +461,6 @@ class BrowserFetch:
 
         self._nav_used += 1
         if self._nav_used == 1:
-            from . import pacing
-
             self.log(f"[fetch] 导航通道就绪（判据 {ready}，运行时 state {len(runtime)} 字符）")
             self.log(f"[pace] {pacing.describe()}")
         self._after_note()
@@ -500,14 +474,10 @@ class BrowserFetch:
         实测吞吐会从 7 条/分钟涨到 16 条/分钟。速率要按"每分钟多少次"定，
         再倒推等待。
         """
-        from . import pacing
-
         pacing.DOC.wait()
 
     def _after_note(self) -> None:
         """一篇处理完之后：记一次，到点做长停顿。"""
-        from . import pacing
-
         pacing.DOC.tick()
 
     def fetch_image(self, url: str) -> tuple[bytes, str]:
@@ -520,8 +490,6 @@ class BrowserFetch:
 
         返回 (bytes, content_type)；HTTP 非 200 抛异常，由调用方记原因。
         """
-        import base64
-
         if self._ctx is None:
             self.open()
         result = self._page.evaluate(
@@ -543,10 +511,15 @@ class BrowserFetch:
         return base64.b64decode(result.get("b64") or ""), result.get("ct") or ""
 
     def close(self) -> None:
-        for obj in (self._ctx, self._pw):
+        """先关上下文再停 playwright；幂等，启动重试循环里会反复调用。"""
+        if self._ctx is not None:
             try:
-                if obj is not None:
-                    obj.close() if obj is self._ctx else obj.stop()
+                self._ctx.close()
+            except Exception:
+                pass
+        if self._pw is not None:
+            try:
+                self._pw.stop()
             except Exception:
                 pass
         self._ctx = self._pw = None
@@ -611,8 +584,6 @@ class Capturer:
             text = body.get("body") or ""
             if body.get("base64Encoded"):
                 try:
-                    import base64
-
                     text = base64.b64decode(text).decode("utf-8", "replace")
                 except Exception:
                     continue
@@ -706,6 +677,7 @@ class Capturer:
                 viewport={"width": 1280, "height": 900},
                 args=["--disable-blink-features=AutomationControlled"],
             )
+            page = None
             try:
                 page = ctx.pages[0] if ctx.pages else ctx.new_page()
                 cdp = ctx.new_cdp_session(page)
@@ -740,7 +712,7 @@ class Capturer:
 
                 return self._scroll_loop(page, cdp)
             finally:
-                if self.keep_open:
+                if self.keep_open and page is not None:
                     self.log("[capture] --keep-open：窗口保留，手动关闭窗口后退出。")
                     try:
                         self._hold(page)

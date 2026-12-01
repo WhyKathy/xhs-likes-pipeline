@@ -52,15 +52,15 @@ def _validate(data: bytes, ctype: str) -> None:
         raise DownloadError(f"返回的不是图片: {ctype}")
 
 
-def _save(data: bytes, ctype: str, url: str, dest_dir: Path, index: int) -> tuple[Path, int]:
+def _save(data: bytes, ctype: str, url: str, dest_dir: Path, index: int) -> Path:
     ext = _ext_for(ctype, url)
     dest = Path(dest_dir) / f"{index:02d}{ext}"
     store.atomic_write_bytes(dest, data)
-    return dest, len(data)
+    return dest
 
 
-def download(url: str, dest_dir: Path, index: int, timeout: float = 30.0) -> tuple[Path, int]:
-    """裸连接下载到 dest_dir/{index:02d}.{ext}。返回 (路径, 字节数)。
+def download(url: str, dest_dir: Path, index: int, timeout: float = 30.0) -> Path:
+    """裸连接下载到 dest_dir/{index:02d}.{ext}，返回路径。
 
     文件名用序号而非原始 hash：序号是 media[] 顺序与 ocr_text.md 段落对应的根基。
     """
@@ -85,7 +85,7 @@ def download_via(
     dest_dir: Path,
     index: int,
     fetch_bytes,
-) -> tuple[Path, int]:
+) -> Path:
     """走注入的取字节函数（浏览器 context）下载，走同一套校验与落盘。"""
     try:
         data, ctype = fetch_bytes(url)
@@ -135,30 +135,31 @@ def download_all(
         # 实测这正是最先被 403 的地方。速率由 pacing.IMG 统一管。
         if i > 1:
             pacing.IMG.wait()
+        path: Path | None = None
         last: str = ""
         channel = "none"
         for attempt in range(retries + 1):
             try:
-                p, _ = download(u, dest_dir, i)
+                path = download(u, dest_dir, i)
                 channel = "direct"
-                ok.append((i, p, u))
                 break
             except DownloadError as e:
                 last = str(e)
                 # 403 直接降级，不退避：封锁窗口以分钟计，秒级重试全落在窗口内。
+                # 浏览器通道也失败就到此为止——同一张图再裸连一次不会变好。
                 if fallback is not None and "HTTP 403" in last:
                     try:
-                        p, _ = download_via(u, dest_dir, i, fallback)
+                        path = download_via(u, dest_dir, i, fallback)
                         channel = "browser"
-                        ok.append((i, p, u))
-                        break
                     except DownloadError as e2:
                         last = f"{last}；{e2}"
+                    break
                 if attempt < retries:
-                    delay = _RETRY_DELAYS[min(attempt, len(_RETRY_DELAYS) - 1)]
-                    time.sleep(delay)
-        else:
+                    time.sleep(_RETRY_DELAYS[min(attempt, len(_RETRY_DELAYS) - 1)])
+        if path is None:
             bad.append((i, u, last))
+        else:
+            ok.append((i, path, u))
         if channel_sink is not None:
             channel_sink.append(channel)
     return ok, bad

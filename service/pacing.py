@@ -44,16 +44,13 @@ class Pacer:
         per_min: float,
         min_gap: float = 0.0,
         jitter: float = 0.3,
-        name: str = "",
     ):
         self.per_min = per_min
         self.min_gap = min_gap
         self.jitter = jitter
-        self.name = name
         self._next = 0.0
         self._factor = 1.0
         self._lock = threading.Lock()
-        self._sent = 0
 
     @property
     def interval(self) -> float:
@@ -81,16 +78,14 @@ class Pacer:
             return -1.0 if self._expired(deadline) else 0.0
         with self._lock:
             now = time.monotonic()
-            if self._expired(deadline, now):
-                return -1.0
             target = max(now, self._next)
+            # 越界的这一次不发，也不推进计划：停机信号必须是无副作用的。
+            if self._expired(deadline, target):
+                return -1.0
             # 抖动只往后推，绝不向前压缩间隔：向前抖会让连续几个短间隔
             # 把 60s 窗口塞进 7 次请求，直接突破 AC-18 的速率上限。
             self._next = target + iv + random.uniform(0, iv * self.jitter)
-            if self._expired(deadline, target):
-                return -1.0
             delay = target - now
-            self._sent += 1
         if delay > 0:
             time.sleep(delay)
             return delay
@@ -110,7 +105,7 @@ class DocPacer(Pacer):
     """
 
     def __init__(self, per_min: float, min_gap: float = 1.5, log=None):
-        super().__init__(per_min=per_min, min_gap=min_gap, name="doc")
+        super().__init__(per_min=per_min, min_gap=min_gap)
         self.log = log
         self.pause_every = int(_envf("XHS_PAUSE_EVERY", 18))
         self.pause_lo = _envf("XHS_PAUSE_MIN", 20)
@@ -136,7 +131,6 @@ DOC = DocPacer(
 IMG = Pacer(
     per_min=_envf("XHS_IMAGES_PER_MIN", 25),
     min_gap=_envf("XHS_MIN_IMG_GAP", 0.15),
-    name="img",
 )
 
 # 本次会话的起始时刻，用于"跑多久就歇"的判断

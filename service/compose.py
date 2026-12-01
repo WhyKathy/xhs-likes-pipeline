@@ -1,7 +1,6 @@
 """LLM 写稿：把素材包按主题写成汇总正文，落进 drafts/ 供 summary build 组装。
 
-这是整条流水线唯一会发网络请求的一步，且只访问用户自己配置的兼容 OpenAI 的
-端点——不带浏览器登录态，不访问小红书。
+模型调用统一走 `llm.chat`，本模块只管 prompt、对账、落盘。
 
 三条硬约束（PRD §10.4 / §12.4）：
   1. 对账不过不写盘。参与汇总的 note_id 缺一个都不行，重试一次仍缺就报失败。
@@ -16,11 +15,10 @@ from __future__ import annotations
 import json
 import os
 import re
-import urllib.error
-import urllib.request
 from pathlib import Path
 
-from . import classifier, siwc
+from . import classifier, llm
+from .llm import LLMError as ComposeError  # 历史名称，外部代码与测试按它捕获
 from .summary import missing_ids, slug, topics_of
 
 SYSTEM_PROMPT = """你在给一个人的小红书收藏做主题汇总。素材是多条笔记，正文里可能有 OCR 识别出的图片文字。
@@ -40,65 +38,6 @@ SYSTEM_PROMPT = """你在给一个人的小红书收藏做主题汇总。素材�
 - 不要写 [[ ]] 双链。
 - 风格平实：短句，不排比，不用破折号造金句，不写「首先/其次/综上所述」，不解释自己在写什么。
 - 输出 Markdown，从 "# 主题名" 开始，到来源索引结束。不要输出 JSON、不要加代码围栏。"""
-
-
-class ComposeError(RuntimeError):
-    """配置缺失或调用失败，调用方据此决定退出码。"""
-
-
-def chat(cfg: classifier.LLMConfig, system: str, user: str,
-         temperature: float = 0.0, max_tokens: int = 8192,
-         timeout: float = 180.0) -> str:
-    """调一次兼容 OpenAI 的 chat/completions，返回 content 文本。
-
-    失败抛 ComposeError，不带异常文本里的 key。大素材 + 长输出，超时给得宽松。
-    """
-    if not cfg.configured:
-        if cfg.mode == "chatgpt":
-            raise ComposeError("chatgpt 模式还没登录：先跑 python3 -m service llm login")
-        raise ComposeError(
-            "写稿需要 LLM 但没有配置。设置 PIPE_LLM_BASE_URL / PIPE_LLM_API_KEY "
-            "（或写进 data/state/config.json 的 llm 段）后重跑 --from 4"
-        )
-    if cfg.mode == "chatgpt":
-        try:
-            return siwc.chat(
-                system, user, cfg.model, cfg.state_dir,
-                timeout=timeout,
-            )
-        except siwc.SIWCError as e:
-            raise ComposeError(str(e)) from None
-
-    body = json.dumps({
-        "model": cfg.model,
-        "temperature": temperature,
-        "max_tokens": max_tokens,
-        "messages": [
-            {"role": "system", "content": system},
-            {"role": "user", "content": user},
-        ],
-    }, ensure_ascii=False).encode("utf-8")
-    req = urllib.request.Request(
-        cfg.base_url.rstrip("/") + "/chat/completions",
-        data=body,
-        headers={
-            "Content-Type": "application/json",
-            "Authorization": f"Bearer {cfg.api_key}",
-        },
-        method="POST",
-    )
-    try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            data = json.loads(resp.read().decode("utf-8", "replace"))
-    except urllib.error.HTTPError as e:
-        raise ComposeError(f"LLM 返回 HTTP {e.code}") from None
-    except (urllib.error.URLError, TimeoutError, OSError, json.JSONDecodeError) as e:
-        raise ComposeError(f"LLM 调用失败：{type(e).__name__}") from None
-
-    try:
-        return data["choices"][0]["message"]["content"] or ""
-    except (KeyError, IndexError, TypeError):
-        raise ComposeError("LLM 返回结构不符合预期（缺 choices[0].message.content）") from None
 
 
 def _clean(text: str) -> str:
@@ -153,7 +92,7 @@ def compose_topic(
         if not lost and "[[" not in body:
             return {"action": "skipped", "reason": "草稿已存在且对账通过", "retries": 0, "calls": 0}
 
-    send = chat_fn or (lambda sys_, user_: chat(cfg, sys_, user_))
+    send = chat_fn or (lambda sys_, user_: llm.chat(cfg, sys_, user_))
     text, retries = "", 0
     for attempt in range(2):
         calls += 1

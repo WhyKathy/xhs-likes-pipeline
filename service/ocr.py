@@ -13,6 +13,7 @@
 
 from __future__ import annotations
 
+import importlib
 import threading
 from pathlib import Path
 
@@ -25,20 +26,20 @@ _initialized = False
 _VISION_LANGS = ["zh-Hans", "en-US"]
 
 
-def _vision_available() -> bool:
+def _installed(module: str) -> bool:
     try:
-        import ocrmac  # noqa: F401
+        importlib.import_module(module)
     except Exception:
         return False
     return True
+
+
+def _vision_available() -> bool:
+    return _installed("ocrmac")
 
 
 def _paddle_available() -> bool:
-    try:
-        import paddleocr  # noqa: F401
-    except Exception:
-        return False
-    return True
+    return _installed("paddleocr")
 
 
 def backend() -> str:
@@ -61,24 +62,34 @@ def status() -> tuple[bool, str]:
     return False, "未安装 OCR 后端（pip install ocrmac 即可，macOS 原生、无需模型）"
 
 
-def _run_vision(paths: list[Path]) -> tuple[list[tuple[str, str]], str]:
-    from ocrmac import ocrmac
+def _run_each(paths: list[Path], recognize) -> tuple[list[tuple[str, str]], str]:
+    """逐张识别。单张失败不影响其它张，失败的那张留空串占位。
 
+    两个后端的差异只在 recognize 一个函数里，外壳完全一样，所以合在这里。
+    """
     out: list[tuple[str, str]] = []
     errors: list[str] = []
     for p in paths:
         p = Path(p)
         try:
-            # Vision 自己按阅读顺序返回，不再按 bbox 的 y 重排——
-            # 分栏排版下那样做会把左右两列串成一行。
-            res = ocrmac.OCR(str(p), language_preference=_VISION_LANGS).recognize()
-            lines = [t.strip() for t, _conf, _box in res if t and t.strip()]
-            out.append((p.name, "\n".join(lines)))
+            out.append((p.name, recognize(p)))
         except Exception as e:  # 单张失败不影响其它张
             errors.append(f"{p.name}: {str(e)[:80]}")
             out.append((p.name, ""))
     note = "" if not errors else "部分图片 OCR 失败: " + "; ".join(errors[:3])
     return out, note
+
+
+def _run_vision(paths: list[Path]) -> tuple[list[tuple[str, str]], str]:
+    from ocrmac import ocrmac
+
+    def recognize(p: Path) -> str:
+        # Vision 自己按阅读顺序返回，不再按 bbox 的 y 重排——
+        # 分栏排版下那样做会把左右两列串成一行。
+        res = ocrmac.OCR(str(p), language_preference=_VISION_LANGS).recognize()
+        return "\n".join(t.strip() for t, _conf, _box in res if t and t.strip())
+
+    return _run_each(paths, recognize)
 
 
 def _get_paddle():
@@ -154,27 +165,14 @@ def _run_paddle(paths: list[Path]) -> tuple[list[tuple[str, str]], str]:
     engine = _get_paddle()
     if engine is None:
         return [], f"PaddleOCR 初始化失败: {_init_error}"
-
-    out: list[tuple[str, str]] = []
-    errors: list[str] = []
-    for p in paths:
-        p = Path(p)
-        try:
-            res = engine.ocr(str(p), cls=True)
-            out.append((p.name, _lines_of(res)))
-        except Exception as e:  # 单张失败不影响其它张
-            errors.append(f"{p.name}: {str(e)[:80]}")
-            out.append((p.name, ""))
-
-    note = "" if not errors else "部分图片 OCR 失败: " + "; ".join(errors[:3])
-    return out, note
+    return _run_each(paths, lambda p: _lines_of(engine.ocr(str(p), cls=True)))
 
 
 def run(paths: list[Path]) -> tuple[list[tuple[str, str]], str]:
     """对一批图片做 OCR。
 
-    返回 ([(文件名, 文本)], 说明)。说明非空表示整体没跑成（缺依赖/初始化失败），
-    此时调用方应把状态记为 partial 而不是 ok。
+    返回 ([(文件名, 文本)], 说明)。说明是给人看的失败摘要：整体没跑成（缺依赖/
+    初始化失败）时带原因，单张失败时带前几条原因。调用方据此决定要不要记 partial。
     """
     ok, why = status()
     if not ok:

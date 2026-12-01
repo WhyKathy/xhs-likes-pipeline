@@ -20,7 +20,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
 from tests import tmpdir  # noqa: E402
-from service import classifier, compose, siwc  # noqa: E402
+from service import classifier, compose, llm, siwc  # noqa: E402
 
 
 def sse(*events: dict) -> bytes:
@@ -187,10 +187,10 @@ class ChatTest(unittest.TestCase):
             siwc.chat("s", "u", "", self.state)
         self.assertIn("PIPE_LLM_MODEL", str(cm.exception))
 
-    def test_compose_dispatches_to_siwc(self):
+    def test_llm_dispatches_to_siwc(self):
         cfg = classifier.LLMConfig(mode="chatgpt", state_dir=self.state, model="gpt-6.2-sol")
         with patch.object(siwc, "chat", return_value="# 汇总\n正文") as fake:
-            out = compose.chat(cfg, "sys", "user")
+            out = llm.chat(cfg, "sys", "user")
         self.assertEqual(out, "# 汇总\n正文")
         self.assertEqual(fake.call_args.args[:3], ("sys", "user", "gpt-6.2-sol"))
 
@@ -207,10 +207,40 @@ class ChatTest(unittest.TestCase):
             seen.append(req)
             return R()
 
-        with patch.object(compose.urllib.request, "urlopen", fake):
-            self.assertEqual(compose.chat(cfg, "s", "u"), "ok")
+        with patch.object(llm.urllib.request, "urlopen", fake):
+            self.assertEqual(llm.chat(cfg, "s", "u"), "ok")
         self.assertEqual(seen[0].full_url, "http://x/v1/chat/completions")
-        self.assertNotIn("SECRET", str(compose.chat.__doc__ or ""))
+        self.assertNotIn("SECRET", str(llm.chat.__doc__ or ""))
+
+    def test_suggest_routes_through_llm(self):
+        """回归：suggest 曾经自己发请求。
+
+        chatgpt 模式下 base_url 是空串，Request 构造时 URL 没有 scheme，直接抛
+        ValueError——它还会逃出「任何失败都不抛异常」的承诺，于是 worker 把每一条
+        笔记都记成 dead。改成走 llm.chat 后两种模式只有一处差异。
+        """
+        cfg = classifier.LLMConfig(mode="chatgpt", state_dir=self.state, model="gpt-6.2-sol")
+        reply = '{"topic": "面经题库", "confidence": "high"}'
+        with patch.object(llm, "chat", return_value=reply) as fake:
+            topic, conf, note = classifier.suggest(cfg, "payload")
+        self.assertEqual((topic, conf, note), ("面经题库", "high", "gpt-6.2-sol"))
+        fake.assert_called_once()
+        self.assertIn("面经题库", fake.call_args.args[1])  # 提示词带着词表
+
+    def test_suggest_drops_words_outside_vocabulary(self):
+        """自由词表会让口径随模型措辞漂移，词表外的词一律作废。"""
+        cfg = classifier.LLMConfig(mode="chatgpt", state_dir=self.state, model="gpt-6.2-sol")
+        reply = '{"topic": "AI Agent 工程实践", "confidence": "high"}'
+        with patch.object(llm, "chat", return_value=reply):
+            topic, conf, _ = classifier.suggest(cfg, "payload")
+        self.assertEqual((topic, conf), ("", "low"))
+
+    def test_suggest_swallows_llm_error(self):
+        cfg = classifier.LLMConfig(mode="chatgpt", state_dir=self.state, model="gpt-6.2-sol")
+        with patch.object(llm, "chat", side_effect=llm.LLMError("LLM 返回 HTTP 500")):
+            cat, conf, note = classifier.suggest(cfg, "payload")
+        self.assertEqual((cat, conf), ("", "low"))
+        self.assertIn("HTTP 500", note)
 
 
 class RefreshTest(unittest.TestCase):

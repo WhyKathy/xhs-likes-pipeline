@@ -77,7 +77,7 @@ class NoteUnavailable(DetailError):
 
 
 def build_url(note_id: str, token: str, source: str = "pc_user") -> str:
-
+    """token 整体编码：它本身可能带 + / = 这些会把 query 拆坏的字符。"""
     return DETAIL_URL.format(note_id=note_id, token=quote(token, safe=""), source=source)
 
 
@@ -163,16 +163,28 @@ def extract_state(html: str) -> dict:
     except json.JSONDecodeError:
         pass
 
-    # 兜底：把 JS 字面量替换成 JSON 合法值。顺序要从长到短，避免 undefined 被拆坏。
+    # 兜底：把 JS 字面量替换成 JSON 合法值。
     fixed = re.sub(r"\bundefined\b", "null", blob)
     fixed = re.sub(r"\bNaN\b", "null", fixed)
     fixed = re.sub(r"\bInfinity\b", "null", fixed)
     fixed = _MAP_LIT.sub(_obj_to_pairs, fixed)
-    # 单引号与无引号键：只在 JSON.parse 失败后再试，能过就不用（避免误伤含引号的正文）
     try:
         return json.loads(fixed)
     except json.JSONDecodeError as e:
         raise DetailError(f"__INITIAL_STATE__ 无法解析: {e}", retryable=False) from e
+
+
+def replace_state(html: str, state_json: str) -> str:
+    """把 HTML 里的 __INITIAL_STATE__ 换成新值；原页没有就前置一段 script。
+
+    浏览器抓取拿到的是运行时对象，而 DOM 里的 script 是 SSR 直出的旧值（常常
+    没有 note 节点）。存档要用前者，替换规则属于这一层——不该让调用方去碰
+    正则的捕获组边界。
+    """
+    m = _STATE_RE.search(html or "")
+    if m:
+        return html[: m.start(1)] + state_json + html[m.end(1):]
+    return f"<script>window.__INITIAL_STATE__={state_json}</script>" + (html or "")
 
 
 def pick_note(state: dict, note_id: str) -> dict:

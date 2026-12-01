@@ -28,7 +28,7 @@ ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from service import library, selection  # noqa: E402
+from service import library, selection, taxonomy  # noqa: E402
 from service.selection import COLUMNS  # noqa: E402
 
 DATA = Path(os.environ.get("PIPE_DATA_DIR") or ROOT / "data").resolve()
@@ -201,18 +201,27 @@ def read_selection(path: Path | None = None) -> dict[str, str]:
 
 
 def split_by_topic(items: list[dict], tmap: dict) -> tuple[dict[tuple[str, str], list[dict]], list[str]]:
-    """按 大类→主题→细类 的显式映射分组。
+    """按 大类→主题 分组。
 
-    空细类（原无建议分类、人工判定的）走 `__default__`；映射里查不到的非空细类
-    说明配置漏了，单独报出来，不静默塞进「未归类」。
+    三种输入都要能落位：
+      1. 主题名本身就是词表里的主题（采集期归类的产物）→ 直接用它
+      2. 老数据里的自由标签（"大模型学习"）→ 查 topic_map 的别名
+      3. 都没有 → 落到该大类的 default，并记进 unmapped
+
+    unmapped 只统计真没对上的，不静默塞进「未归类」——它涨起来说明词表漏了东西。
     """
     sub2topic = {}
     for cat, topics in tmap.items():
         for topic, subs in topics.items():
             if topic == "__default__":
                 continue
+            sub2topic[(cat, topic)] = topic  # 主题名自映射：新数据不用别名表
             for s in subs:
                 sub2topic[(cat, s)] = topic
+    for cat in taxonomy.names():
+        for topic in taxonomy.topics_of(cat):
+            sub2topic[(cat, topic)] = topic
+
     out = defaultdict(list)
     unmapped = []
     for m in items:
@@ -222,11 +231,9 @@ def split_by_topic(items: list[dict], tmap: dict) -> tuple[dict[tuple[str, str],
         if topic is None:
             if sub:
                 unmapped.append(f"{cat}/{sub}")
-                topic = "未归类"
-            else:
-                topic = tmap.get(cat, {}).get("__default__") or next(
-                    (k for k in tmap.get(cat, {}) if k != "__default__"), "未归类"
-                )
+            topic = (tmap.get(cat, {}).get("__default__")
+                     or taxonomy.default_of(cat)
+                     or "未归类")
         out[(cat, topic)].append(m)
     return out, unmapped
 

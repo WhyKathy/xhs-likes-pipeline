@@ -56,27 +56,23 @@ def selected(rows: list[dict[str, str]]) -> set[str]:
     return {(r.get("大类") or "").strip() for r in rows if is_selected(r)} - {""}
 
 
-def plan_topics(plan_path: Path) -> dict[str, list[str]]:
-    """从汇总计划里取「大类 → 主题列表」，用来补清单的行与主题数。"""
+def _load_plan(plan_path: Path) -> dict:
     p = Path(plan_path)
-    if not p.exists():
-        return {}
-    plan = json.loads(p.read_text(encoding="utf-8"))
+    return json.loads(p.read_text(encoding="utf-8")) if p.exists() else {}
+
+
+def _plan_topics(plan: dict) -> dict[str, list[str]]:
+    """从汇总计划里取「大类 → 主题列表」，用来补清单的行与主题数。"""
     out: dict[str, list[str]] = {}
     for pack in plan.get("packs", []):
-        cat = pack["category"]
-        out.setdefault(cat, [])
-        if pack["topic"] not in out[cat]:
-            out[cat].append(pack["topic"])
+        tps = out.setdefault(pack["category"], [])
+        if pack["topic"] not in tps:
+            tps.append(pack["topic"])
     return out
 
 
-def plan_counts(plan_path: Path) -> dict[str, int]:
+def _plan_counts(plan: dict) -> dict[str, int]:
     """按计划统计每个大类参与汇总的条数（分片会重复列出同一主题的条目，去重）。"""
-    p = Path(plan_path)
-    if not p.exists():
-        return {}
-    plan = json.loads(p.read_text(encoding="utf-8"))
     seen: dict[str, set[str]] = {}
     for pack in plan.get("packs", []):
         seen.setdefault(pack["category"], set()).update(pack["notes"])
@@ -89,10 +85,11 @@ def refresh(rows: list[dict[str, str]], plan_path: Path) -> tuple[list[dict[str,
     计划里新出现的大类默认不选：新增内容该由人再确认一次，不能因为跑了一次
     plan 就悄悄进库。返回 (rows, 新增的大类名)。
     """
-    topics = plan_topics(plan_path)
+    plan = _load_plan(plan_path)
+    topics = _plan_topics(plan)
     if not topics:
         return rows, []
-    counts = plan_counts(plan_path)
+    counts = _plan_counts(plan)
     by_cat = {(r.get("大类") or "").strip(): r for r in rows}
     added: list[str] = []
     for cat, tps in topics.items():
@@ -120,18 +117,16 @@ def apply_choice(rows: list[dict[str, str]], cats: set[str], chosen: bool) -> No
 
 
 def parse_answer(text: str) -> bool | None:
-    """把一次输入翻成三态：True 选、False 不选、None 跳过（回车或看不懂）。"""
+    """把一次输入翻成三态：True 选、False 不选、None 看不懂。
+
+    空输入不归这里管：`run_interactive` 把回车当「取默认值」先行处理。
+    """
     t = (text or "").strip().lower()
     if t in _YES_WORDS:
         return True
     if t in _NO_WORDS:
         return False
     return None
-
-
-def current_choice(row: dict[str, str]) -> bool:
-    """这行当前的取舍。空值按「否」——新增大类默认不入库。"""
-    return is_selected(row)
 
 
 def prompt_hint(default: bool) -> str:
@@ -150,16 +145,16 @@ def run_interactive(rows: list[dict[str, str]], ask=input) -> list[dict[str, str
         cat = (r.get("大类") or "").strip()
         if not cat:
             continue
-        default = current_choice(r)
+        default = is_selected(r)
         head = f"[{i}/{len(rows)}] {cat}  {r.get('条数') or '?'} 条 / {r.get('主题数') or '?'} 主题"
+        hint = ""
         while True:
-            ans = ask(f"{head}\n  入库？{prompt_hint(default)} ").strip()
+            ans = ask(f"{hint}{head}\n  入库？{prompt_hint(default)} ").strip()
             if ans.lower() == "q":
                 return rows
             v = default if not ans else parse_answer(ans)
-            if v is None:
-                print("  只认 y / n / q，或直接回车")
-                continue
-            r["入库"] = YES if v else NO
-            break
+            if v is not None:
+                r["入库"] = YES if v else NO
+                break
+            hint = "  只认 y / n / q，或直接回车\n"
     return rows
