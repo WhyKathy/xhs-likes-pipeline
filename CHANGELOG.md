@@ -3,11 +3,16 @@
 按 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 分组，版本号遵循[语义化版本](https://semver.org/lang/zh-CN/)。
 只记**用户能感知的变化**与**必须知道的限制**，不逐条罗列 commit。
 
+## [2.3.1] - 2026-12-02
+
+- macOS、Windows 和 Linux 统一从 GitHub 下载源码，在终端运行。原有的命令和终端输出继续使用。
+- 用过旧下载包的用户可以把 `PIPE_DATA_DIR` 指向原数据目录，继续用已有档案。
+
 ## [2.3.0] - 2026-12-02
 
 ### 新增
 
-- GitHub Releases 提供 macOS 和 Linux 预打包版本。Windows 下载源码，在 PowerShell 运行。
+- 增加两条离线试用样例。
 - 使用 `db add FILE` 离线录入已有的笔记文本，复用原档案格式和 SQLite 检索。
 
 ### 修复

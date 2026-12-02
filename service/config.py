@@ -6,7 +6,6 @@ import json
 import os
 import secrets
 import socket
-import sys
 import tempfile
 from pathlib import Path
 
@@ -22,18 +21,7 @@ class Config:
     def __init__(self, data_dir: Path | None = None):
         env = os.environ.get("PIPE_DATA_DIR")
         project_root = Path(__file__).resolve().parents[1]
-        if getattr(sys, "frozen", False):
-            if sys.platform == "darwin":
-                default_data = Path.home() / "Library" / "Application Support" / APP_ID
-            elif sys.platform == "win32":
-                default_data = Path(os.environ.get("LOCALAPPDATA") or Path.home()) / APP_ID
-            else:
-                default_data = Path(os.environ.get("XDG_DATA_HOME") or Path.home() / ".local" / "share") / APP_ID
-            base = Path.cwd()
-        else:
-            default_data = project_root / "data"
-            base = project_root
-        self.data_dir = Path(data_dir or (base / env if env else default_data)).resolve()
+        self.data_dir = Path(data_dir).resolve() if data_dir else (project_root / (env or "data")).resolve()
         # Explicit data directories own their temporary paths.
         self._pin_tempdir = data_dir is None and not env
         self.browser_profile = self.data_dir / "browser-profile"
