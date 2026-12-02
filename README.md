@@ -7,7 +7,7 @@
 > [!WARNING]
 > 我在使用本工具采集时曾收到小红书的「账号异常提醒」，提醒指出多次违规可能影响账号权益与流量。请谨慎进行采集；若出现提醒、验证码或访问受限提示，应立即停止采集。
 
-![收到的小红书账号异常提醒截图](docs/assets/account-warning.png)
+<a href="docs/assets/account-warning.png"><img src="docs/assets/account-warning.png" alt="收到的小红书账号异常提醒截图" width="500"></a>
 
 ## 核心能力
 
@@ -36,7 +36,7 @@ Windows 用户在 PowerShell 中操作，下文命令里的 `python3` 换成 `py
 
 ## 快速开始
 
-![流程图：采集列表入队，服务保存档案，导入 SQLite 后在终端搜索](docs/assets/backup-flow.png)
+<a href="docs/assets/backup-flow.png"><img src="docs/assets/backup-flow.png" alt="流程图：采集列表入队，服务保存档案，导入 SQLite 后在终端搜索" width="640"></a>
 
 ### 1. 克隆仓库，启动服务
 
@@ -116,7 +116,8 @@ data/
 └── derived/               # Obsidian 预演输出
 ```
 
-📦 换电脑时把整个 `data/` 目录带走，将 `PIPE_DATA_DIR` 指向它即可。**这个目录里可能包含 Chrome 登录状态和模型凭据，不要上传到公开仓库。**
+> [!NOTE]
+> 📦 换电脑时把整个 `data/` 目录带走，将 `PIPE_DATA_DIR` 指向它即可。**这个目录里可能包含 Chrome 登录状态和模型凭据，不要上传到公开仓库。**
 
 ## 导入已有笔记
 
@@ -135,14 +136,15 @@ python3 -m service db search "旅行书"
 
 ## 离线试用
 
-🧪 想先试试搜索，克隆仓库后跑这两条。第一条会导入两篇样例，全程不用登录。
+> [!TIP]
+> 🧪 想先试试搜索，克隆仓库后跑这两条。第一条会导入两篇样例，全程不用登录。
 
 ```bash
 python3 -m service db add templates/sample-notes.jsonl
 python3 -m service db search "沿河走"
 ```
 
-![终端实跑样例：导入两条笔记，搜「沿河走」命中周末散步路线](docs/assets/terminal-demo.png)
+<a href="docs/assets/terminal-demo.png"><img src="docs/assets/terminal-demo.png" alt="终端实跑样例：导入两条笔记，搜「沿河走」命中周末散步路线" width="600"></a>
 
 「沿河走」出现在《周末散步路线》的正文里，所以会搜到这篇。想把样例单独放一份，可以先把 `PIPE_DATA_DIR` 指向一个空目录。
 
