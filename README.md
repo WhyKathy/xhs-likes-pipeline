@@ -15,7 +15,7 @@ python3 -m service db search "沿河走"
 
 「沿河走」这几个字在正文里，搜出来的是「周末散步路线」。两条样例会写进项目的 `data/`，整个过程不用登录。
 
-Windows 可以用 `py -3` 代替 `python3`。没装 Python 的话，Releases 的 **Assets** 里也有打包好的命令行程序。解压后用 `./xhs`（Windows 用 `.\xhs.exe`）代替 `python3 -m service`，样例文件就在程序旁边，叫 `sample-notes.jsonl`。系统首次启动时可能提示签名。
+Windows 下载源码后，在 PowerShell 里用 `py -3` 代替 `python3`。macOS 和 Linux 也可以从 Releases 的 **Assets** 下载预打包版本，解压后用 `./xhs` 代替 `python3 -m service`，样例在程序旁边的 `sample-notes.jsonl`。macOS 首次启动可能提示签名。
 
 ## 导入自己的笔记
 

@@ -7,7 +7,7 @@
 
 ### 新增
 
-- GitHub Releases 提供可直接运行的 macOS、Windows 和 Linux 版本，包含桌面窗口和离线样例。
+- GitHub Releases 提供 macOS 和 Linux 预打包版本。Windows 下载源码，在 PowerShell 运行。
 - 使用 `db add FILE` 离线录入已有的笔记文本，复用原档案格式和 SQLite 检索。
 
 ### 修复

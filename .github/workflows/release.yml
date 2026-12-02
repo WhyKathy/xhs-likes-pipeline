@@ -15,16 +15,10 @@ jobs:
         include:
           - runner: macos-15
             asset: macos-arm64
-            binary: xhs
           - runner: macos-15-intel
             asset: macos-x64
-            binary: xhs
-          - runner: windows-2022
-            asset: windows-x64
-            binary: xhs.exe
           - runner: ubuntu-22.04
             asset: linux-x64
-            binary: xhs
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 20
     env:
@@ -40,25 +34,18 @@ jobs:
         run: python -m PyInstaller --noconfirm --clean --onefile --name xhs --paths . --add-data "templates:templates" service/__main__.py
       - name: Test packaged executable
         shell: bash
-        run: python tools/smoke_release.py "dist/${{ matrix.binary }}" "${GITHUB_REF_NAME#v}"
+        run: python tools/smoke_release.py dist/xhs "${GITHUB_REF_NAME#v}"
       - name: Bundle download
         shell: bash
         run: |
           asset="xhs-${GITHUB_REF_NAME#v}-${{ matrix.asset }}"
           mkdir -p "download/$asset"
-          cp "dist/${{ matrix.binary }}" README.md LICENSE templates/sample-notes.jsonl "download/$asset/"
-          if [[ "${{ runner.os }}" == Windows ]]; then
-            cd download
-            python -m zipfile -c "$asset.zip" "$asset"
-          else
-            tar -czf "download/$asset.tar.gz" -C download "$asset"
-          fi
+          cp dist/xhs README.md LICENSE templates/sample-notes.jsonl "download/$asset/"
+          tar -czf "download/$asset.tar.gz" -C download "$asset"
       - uses: actions/upload-artifact@v4
         with:
           name: ${{ matrix.asset }}
-          path: |
-            download/*.tar.gz
-            download/*.zip
+          path: download/*.tar.gz
 
   publish:
     needs: build
@@ -76,7 +63,7 @@ jobs:
       - name: Publish verified downloads
         shell: bash
         run: |
-          (cd assets && sha256sum -- *.zip *.tar.gz > SHA256SUMS)
+          (cd assets && sha256sum -- *.tar.gz > SHA256SUMS)
           awk '/^## \[/ { if (printing) exit; if (index($0, "[" version "]")) printing=1; next } printing' version="${GITHUB_REF_NAME#v}" CHANGELOG.md > notes.md
           test -s notes.md
           gh release create "$GITHUB_REF_NAME" assets/* --verify-tag --draft --title "$GITHUB_REF_NAME" --notes-file notes.md
