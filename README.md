@@ -6,25 +6,28 @@
 
 ## 下载即用
 
-打开 [GitHub Releases](https://github.com/WhyKathy/xhs-likes-pipeline/releases/latest)，在 **Assets** 里选电脑对应的包，完整解压：
+这个项目可以直接在终端运行。已有 Python 3.10 或更新版本，且 SQLite 支持 FTS5 时，从 [GitHub Releases](https://github.com/WhyKathy/xhs-likes-pipeline/releases/latest) 下载 **Source code (zip)**，解压后在项目目录运行：
 
-| 系统 | 下载文件后缀 | 启动 |
-| --- | --- | --- |
-| macOS，M 系列芯片 | `macos-arm64.tar.gz` | 打开解压目录，在终端运行 `./xhs` |
-| macOS，Intel | `macos-x64.tar.gz` | 打开解压目录，在终端运行 `./xhs` |
-| Windows，64 位 | `windows-x64.zip` | 双击 `xhs.exe` |
-| Ubuntu 22.04+，64 位 | `linux-x64.tar.gz` | 打开解压目录，在桌面环境的终端运行 `./xhs` |
+```bash
+python3 -m service --help
+python3 -m service db add templates/sample-notes.jsonl
+python3 -m service db search "周末散步"
+```
 
-打开窗口后点 **试用样例**，搜索「周末散步」看看效果。导入自己整理的笔记时点 **导入 JSONL**。这里的录入和搜索不需要 Python、Chrome 或账号。桌面版保存在当前用户的数据目录，路径会显示在窗口底部。已有归档可在配置了 `PIPE_DATA_DIR` 后点 **索引现有档案**。下载包保留全部命令，可运行 `./xhs --help`，Windows 用 `.\xhs.exe --help`。首次运行时，操作系统可能显示未公证或未签名提示。
+Windows 上可以把以上命令中的 `python3` 换成 `py -3`。离线录入和搜索只用 Python 标准库，无需登录。样例命令会将两条演示笔记写入当前目录的 `data/`。
 
-## 从源码离线使用
-
-需要 Python 3.10 或更新版本，并且 Python 的 SQLite 支持 FTS5。CI 在 macOS 和 Ubuntu 上运行。离线录入、导入和检索只用 Python 标准库。
+也可以用 Git 获取源码：
 
 ```bash
 git clone https://github.com/WhyKathy/xhs-likes-pipeline.git
 cd xhs-likes-pipeline
 ```
+
+### 已打包的命令行程序
+
+没有 Python 时，可以从 Release 的 **Assets** 下载对应系统的包。macOS 和 Linux 解压后在终端运行 `./xhs --help`，Windows 在 PowerShell 运行 `.\xhs.exe --help`。把上文的 `python3 -m service` 换成对应的程序名即可。包内的样例文件位于 `sample-notes.jsonl`，首次运行可能显示系统签名提示。需要桌面窗口时可运行 `./xhs app` 或 `.\xhs.exe app`。
+
+## 导入自己的笔记
 
 有原始档案时，把 `note_*` 目录放在 `data/raw/` 下，或把 `PIPE_DATA_DIR` 指向已有数据目录，然后导入。
 
@@ -48,7 +51,7 @@ python3 -m service db search "周末散步"
 
 ## 在线采集
 
-仅在平台允许且账号没有异常提醒时使用。它驱动本机 Chrome 访问自己的「赞过」页，需要已有的小红书登录态或由本人扫码。平台可以识别自动化浏览。下载版直接运行 `./xhs serve --no-llm` 和 `./xhs capture`（Windows 用 `.\xhs.exe`）。源码版按下面的步骤运行。
+仅在平台允许且账号没有异常提醒时使用。它驱动本机 Chrome 访问自己的「赞过」页，需要已有的小红书登录态或由本人扫码。平台可以识别自动化浏览。源码版按下面的步骤运行。使用打包程序时，跳过依赖安装，将命令中的 `python3 -m service` 换成 `./xhs`（Windows 用 `.\xhs.exe`）。
 
 ```bash
 python3 -m pip install -r requirements.txt
