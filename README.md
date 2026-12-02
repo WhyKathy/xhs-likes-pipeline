@@ -1,12 +1,10 @@
 # xhs-likes-pipeline
 
-备份小红书「赞过」里的笔记。文件存到 `data/raw/`，断网也能在终端搜正文和图片里识别出来的字。
-
-> 我用在线采集时收到过小红书的「账号异常提醒」。平台提示，多次违规可能影响账号权益和流量。如果你也收到提醒、碰到验证码或访问受限，就停下来。已经存好的笔记照样能离线搜。
+把自己在小红书点过赞的笔记存到电脑上。在终端可以离线搜标题、正文和已经识别的图片文字。
 
 ## 下载即用
 
-电脑上需要 Git 和 Python 3.10 或更新版本，SQLite 要支持 FTS5。打开终端，克隆仓库后跑一下样例。
+需要 Git 和 Python 3.10+。Python 的 SQLite 要支持 FTS5 和 trigram 分词。Windows 在 PowerShell 里用 `py -3` 代替 `python3`。
 
 ```bash
 git clone https://github.com/WhyKathy/xhs-likes-pipeline.git
@@ -15,15 +13,18 @@ python3 -m service db add templates/sample-notes.jsonl
 python3 -m service db search "沿河走"
 ```
 
-「沿河走」这几个字在正文里，搜出来的是「周末散步路线」。两条样例会写进项目的 `data/`，整个过程不用登录。
+空库第一次运行时，终端里会出现这几行。样例和搜索都可以离线跑。
 
-Windows 在 PowerShell 里用 `py -3` 代替 `python3`。
+```text
+新增原始记录 2 条｜已有跳过 0 条｜库内共 2 条
+命中 1 条（全文索引）：
+
+000000000000000000000001  周末散步路线
+```
 
 ## 导入自己的笔记
 
-已经有这工具存过的 `note_*` 目录的话，把它们放在 `data/raw/`，再跑 `python3 -m service db import`。库可以随时重建，笔记原文还在那些目录里。
-
-手头是自己整理的文字，就写个 `notes.jsonl`。每行放一条笔记，填完整的小红书链接、标题和正文。可以照着下面这条写。
+手上已经有标题和正文的话，存成 `notes.jsonl`。一行一条，链接用完整的笔记地址。
 
 ```jsonl
 {"url":"https://www.xiaohongshu.com/explore/000000000000000000000003","title":"旧书店","text":"二楼靠窗的位置有一排二手旅行书。"}
@@ -34,30 +35,39 @@ python3 -m service db add notes.jsonl
 python3 -m service db search "旅行书"
 ```
 
-同一条链接再导入一次，原记录会保留。短链接请先在小红书打开，再复制完整的笔记链接。
+同一篇重复导入会保留原记录。手头已有本工具保存的 `note_*` 目录时，把它们放进 `data/raw/`，再跑 `python3 -m service db import`。
 
 ## 采集自己的「赞过」
 
-仅在平台允许且账号没有异常提醒时使用。它会打开本机 Chrome，需要你自己的小红书登录状态。只做采集和搜索的话，可以关掉模型功能。
+> 我用在线采集时收到过小红书的「账号异常提醒」。小红书提示，多次违规可能影响账号权益和流量。收到提醒、碰到验证码或访问受限时，请停止采集。已经存好的笔记还能离线搜。
+
+在平台允许的情况下，需要用自己的小红书账号在本机 Chrome 登录。先在项目目录启动服务。
 
 ```bash
 python3 -m pip install -r requirements.txt
 python3 -m service serve --no-llm
 ```
 
-让第一个终端继续运行。在同一个项目目录另开一个终端。
+让服务留在第一个终端。同一目录再开一个终端，启动采集。
 
 ```bash
 python3 -m service capture
-python3 -m service stats
 ```
 
-采集窗口关掉后，服务才开始逐条取正文。等 `queued` 和 `processing` 都归零，检查有没有 `failed` 或 `dead`，然后跑 `python3 -m service db import`。[可选 OCR 依赖](requirements-ocr.txt)
+Chrome 采集窗口关掉后，服务会逐条取正文。用 `python3 -m service stats` 看队列。等 `queued` 和 `processing` 都变成 0，检查 `failed` 和 `dead`，最后跑 `python3 -m service db import`，就能搜刚存下来的笔记。
 
-## 备份和 Obsidian
+## 文件放在哪
 
-换电脑时，把整个 `data/` 带走。笔记原文在 `data/raw/`，索引在 `data/state/library.sqlite`。目录里也有 Chrome 登录状态和可能配置的凭据，自己留一份就好。也可以把 `PIPE_DATA_DIR` 指向你自己的档案目录。用 `python3 -m service doctor` 可以看到当前的数据位置。
+原文和已有图片放在 `data/raw/`，搜索索引是 `data/state/library.sqlite`。索引可以用原始档案重建。换电脑时备份整个 `data/`，然后把 `PIPE_DATA_DIR` 指向备份目录。`data/` 还可能存着 Chrome 登录状态和模型凭据，留在自己电脑上。
 
-手头的笔记已经分好类，想按主题写进现有的 Obsidian 库时，用 `python3 -m service run --all --vault "/你的/Obsidian库"`。加 `--dry-run` 可以先看分包结果。正式跑需要模型配置，会把相关笔记和 OCR 文本发给配置的模型服务。写稿失败后可用 `--from 4` 继续，已有的手写段会保留。
+## 写进 Obsidian
 
-其他命令见 `python3 -m service --help`。[开发说明](CONTRIBUTING.md) · [变更记录](CHANGELOG.md) · [MIT 许可](LICENSE)
+已有 Obsidian 库和复核过分类的笔记，可以先跑一次预演。
+
+```bash
+python3 -m service run --dry-run --all --vault "/你的/Obsidian库"
+```
+
+配置模型后，去掉 `--dry-run` 就会按主题写稿。参与汇总的正文和 OCR 文字会发给你配置的模型服务。已经写过的手写段会保留。
+
+`python3 -m service --help` · [OCR 依赖](requirements-ocr.txt) · [开发说明](CONTRIBUTING.md) · [变更记录](CHANGELOG.md) · [MIT 许可](LICENSE)
