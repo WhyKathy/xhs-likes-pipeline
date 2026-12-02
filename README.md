@@ -2,8 +2,6 @@
 
 把小红书「赞过」里的笔记存到电脑上，之后就能像搜文档一样搜索它们。我希望将点赞过的内容持续沉淀进个人知识体系，但这条链路上现有工具无法承接：平台内的点赞列表只能在线翻阅，不能导出，正文和图片文字也无法检索；通用爬虫虽能拉取数据，但拉取之后便止步于此，OCR、打标签、归档搜索都需要另行拼接，而“先预生成标签、再由人工选定大类”这套分类流程也没有现成工具配合。因此我编写了一个同步工具，将笔记采集到本地，为标题、正文和图片文字建立全文索引，断网时也能查询，还可按主题整理进 Obsidian。
 
-<a href="#快速开始"><img src="docs/assets/nav-collect.png" alt="采集入库" width="100" height="28"></a> <a href="#搜索"><img src="docs/assets/nav-search.png" alt="搜索笔记" width="100" height="28"></a> <a href="#离线试用"><img src="docs/assets/nav-offline.png" alt="离线试用" width="100" height="28"></a>
-
 ## 使用前必读
 
 > [!WARNING]
@@ -73,9 +71,9 @@ python3 -m service stats
 
 | 字段 | 含义 |
 | --- | --- |
-| `queued` | 🟠 仍在等待的笔记 |
-| `processing` | 🔵 正在处理的 |
-| `done` | 🟢 已完成 |
+| `queued` | 仍在等待的笔记 |
+| `processing` | 正在处理的 |
+| `done` | 已完成 |
 
 **`queued` 和 `processing` 都归零后，再执行导入。** 如果有 `failed` 或 `dead`，先查看第一个终端的报错信息。`python3 -m service dead` 会列出失效条目的原因。能用的档案可以先入库：
 
@@ -123,7 +121,7 @@ data/
 
 ## 导入已有笔记
 
-📄 把笔记整理成 UTF-8 编码的 `notes.jsonl`，一行一篇，包含完整链接、标题和正文：
+把笔记整理成 UTF-8 编码的 `notes.jsonl`，一行一篇，包含完整链接、标题和正文：
 
 ```jsonl
 {"url":"https://www.xiaohongshu.com/explore/000000000000000000000003","title":"旧书店","text":"二楼靠窗的位置有一排二手旅行书。"}
@@ -160,7 +158,7 @@ python3 -m service db search "沿河走"
 
 ## 写进 Obsidian
 
-💎 在已有的 Obsidian 库上先跑一次预演，查看分包计划：
+在已有的 Obsidian 库上先跑一次预演，查看分包计划：
 
 ```bash
 python3 -m service run --dry-run --all --vault "/你的/Obsidian库"
