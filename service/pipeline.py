@@ -11,6 +11,8 @@ from pathlib import Path
 
 from . import classifier, compose, config, llm, selection, taxonomy, term
 
+ROOT = Path(__file__).resolve().parent.parent
+
 # Display steps from 1 while preserving the CLI's zero-based --from option.
 STEPS = {
     0: "环境检查",
@@ -28,18 +30,16 @@ class PipelineError(RuntimeError):
 
 def _run_cmd(argv: list[str], reporter: term.Reporter) -> None:
     """Run a workflow command and stream its output through the reporter."""
-    frozen = getattr(sys, "frozen", False)
-    prefix = (sys.executable,) if frozen else (sys.executable, "-m", "service")
-    env = os.environ.copy()
-    if frozen:
-        env["PYINSTALLER_RESET_ENVIRONMENT"] = "1"
-    reporter.detail("$ " + ("xhs " if frozen else "python -m service ") + " ".join(argv))
+    parts = [str(a) for a in argv]
+    if parts[1:2] == ["-m"]:
+        shown = "python -m " + " ".join(parts[2:])
+    else:
+        shown = "python " + " ".join(parts[1:])
+    reporter.detail("$ " + shown)
     try:
         proc = subprocess.Popen(
-            [*prefix, *argv], env=env,
-            cwd=None if frozen else Path(__file__).resolve().parents[1],
-            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
-            encoding="utf-8" if frozen else None, errors="replace", bufsize=1,
+            argv, cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+            text=True, errors="replace", bufsize=1,
         )
     except OSError as e:
         raise PipelineError(f"启动失败：{type(e).__name__}") from None
@@ -166,10 +166,10 @@ def run_all(
             steps_done.append(step)
             return result
 
-    run(0, lambda state: _run_cmd(["doctor"], report))
+    run(0, lambda state: _run_cmd([sys.executable, "-m", "service", "doctor"], report))
 
     def import_step(state):
-        argv = ["db", "import"]
+        argv = [sys.executable, "-m", "service", "db", "import"]
         if rebuild:
             argv.append("--rebuild")
         _run_cmd(argv, report)
@@ -192,14 +192,14 @@ def run_all(
     run(2, classify_step)
 
     def select_step(state):
-        _run_cmd(["_kb", "select"], report)
+        _run_cmd([sys.executable, str(ROOT / "tools" / "kb_build.py"), "select"], report)
         if all_cats:
             csv_path = cfg.data_dir / "derived" / "selection.csv"
             rows = selection.load(csv_path)
             selection.apply_choice(rows, {r["大类"] for r in rows}, True)
             selection.save(csv_path, rows)
             report.detail(f"已全选 {len(rows)} 个大类")
-        _run_cmd(["_kb", "plan"], report)
+        _run_cmd([sys.executable, str(ROOT / "tools" / "kb_build.py"), "plan"], report)
 
     run(3, select_step)
 
@@ -236,7 +236,7 @@ def run_all(
 
     def build_step(state):
         _run_cmd(
-            ["summary", "build",
+            [sys.executable, "-m", "service", "summary", "build",
              "--vault", str(vault), "--apply"],
             report,
         )

@@ -499,7 +499,7 @@ def cmd_scaffold(args) -> int:
     return 0
 
 
-def main(argv: list[str] | None = None) -> int:
+def main() -> int:
     ap = argparse.ArgumentParser(description="选择分类、生成素材包、创建草稿或检查汇总进度")
     sub = ap.add_subparsers(dest="cmd", required=True)
     sub.add_parser("select", help="生成大类选择清单")
@@ -507,7 +507,7 @@ def main(argv: list[str] | None = None) -> int:
     sub.add_parser("scaffold", help="为每个主题生成 md 骨架")
     ck = sub.add_parser("check", help="校验汇总产物覆盖率")
     ck.add_argument("--vault", help="知识库根目录，也可用环境变量 XHS_VAULT；给了就优先认已入库的成品")
-    args = ap.parse_args(argv)
+    args = ap.parse_args()
     return {
         "select": cmd_select,
         "plan": cmd_plan,

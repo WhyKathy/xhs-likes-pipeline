@@ -15,7 +15,7 @@ python3 -m service db search "沿河走"
 
 「沿河走」这几个字在正文里，搜出来的是「周末散步路线」。两条样例会写进项目的 `data/`，整个过程不用登录。
 
-Windows 下载源码后，在 PowerShell 里用 `py -3` 代替 `python3`。macOS 和 Linux 也可以从 Releases 的 **Assets** 下载预打包版本，解压后用 `./xhs` 代替 `python3 -m service`，样例在程序旁边的 `sample-notes.jsonl`。macOS 首次启动可能提示签名。
+Windows 在 PowerShell 里用 `py -3` 代替 `python3`。
 
 ## 导入自己的笔记
 
@@ -50,11 +50,11 @@ python3 -m service capture
 python3 -m service stats
 ```
 
-采集窗口关掉后，服务才开始逐条取正文。等 `queued` 和 `processing` 都归零，检查有没有 `failed` 或 `dead`，然后跑 `python3 -m service db import`。打包版可跳过依赖安装，直接用对应的程序名运行这些命令。[可选 OCR 依赖](requirements-ocr.txt)
+采集窗口关掉后，服务才开始逐条取正文。等 `queued` 和 `processing` 都归零，检查有没有 `failed` 或 `dead`，然后跑 `python3 -m service db import`。[可选 OCR 依赖](requirements-ocr.txt)
 
 ## 备份和 Obsidian
 
-换电脑时，把整个 `data/` 带走。笔记原文在 `data/raw/`，索引在 `data/state/library.sqlite`。目录里也有 Chrome 登录状态和可能配置的凭据，自己留一份就好。也可以把 `PIPE_DATA_DIR` 指向你自己的档案目录。打包版可以用 `doctor` 查看实际的数据位置。
+换电脑时，把整个 `data/` 带走。笔记原文在 `data/raw/`，索引在 `data/state/library.sqlite`。目录里也有 Chrome 登录状态和可能配置的凭据，自己留一份就好。也可以把 `PIPE_DATA_DIR` 指向你自己的档案目录。用 `python3 -m service doctor` 可以看到当前的数据位置。
 
 手头的笔记已经分好类，想按主题写进现有的 Obsidian 库时，用 `python3 -m service run --all --vault "/你的/Obsidian库"`。加 `--dry-run` 可以先看分包结果。正式跑需要模型配置，会把相关笔记和 OCR 文本发给配置的模型服务。写稿失败后可用 `--from 4` 继续，已有的手写段会保留。
 
