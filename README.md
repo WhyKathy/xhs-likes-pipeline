@@ -6,9 +6,11 @@
 
 ## 下载即用
 
-先拿两条样例试试。电脑上需要 Python 3.10 或更新版本，SQLite 要支持 FTS5。从 [GitHub Releases](https://github.com/WhyKathy/xhs-likes-pipeline/releases/latest) 下载 **Source code (zip)**，解压后进入项目目录，在终端跑下面两条命令。
+电脑上需要 Git 和 Python 3.10 或更新版本，SQLite 要支持 FTS5。打开终端，克隆仓库后跑一下样例。
 
 ```bash
+git clone https://github.com/WhyKathy/xhs-likes-pipeline.git
+cd xhs-likes-pipeline
 python3 -m service db add templates/sample-notes.jsonl
 python3 -m service db search "沿河走"
 ```
